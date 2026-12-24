@@ -6,13 +6,19 @@ import {
   Copy,
   ExternalLink,
   FolderPlus,
+  Headphones,
   ListPlus,
   Moon,
+  Pause,
   Play,
   Power,
   Repeat,
+  RotateCcw,
   RotateCw,
   Trash2,
+  Volume1,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
@@ -76,6 +82,9 @@ export function WatchView({
   const [posterFailed, setPosterFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isDimmed, setIsDimmed] = useState(false);
+  const [audioOnly, setAudioOnly] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [currentSeconds, setCurrentSeconds] = useState(0);
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [showCollections, setShowCollections] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -86,6 +95,16 @@ export function WatchView({
   );
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const currentVolume =
+    typeof settings.volume === 'number' && Number.isFinite(settings.volume)
+      ? Math.max(0, Math.min(100, Math.round(settings.volume)))
+      : 100;
+  const volumeRef = useRef<number>(currentVolume);
+  const lastNonZeroVolumeRef = useRef<number>(currentVolume > 0 ? currentVolume : 100);
+  volumeRef.current = currentVolume;
+  if (currentVolume > 0) {
+    lastNonZeroVolumeRef.current = currentVolume;
+  }
 
   const queuedIds = new Set(queue.map((q) => q.id));
   const isCurrentQueued = queuedIds.has(video.id);
@@ -96,31 +115,75 @@ export function WatchView({
     setShowCollections(false);
     setIsDimmed(false);
     setRotationMode('none');
+    setCurrentSeconds(0);
+    setIsPlaying(true);
   }, [video.id]);
 
   useEffect(() => {
     if (!isIframeMounted) {
       setRotationMode('none');
+      setCurrentSeconds(0);
+      setIsPlaying(true);
     }
   }, [isIframeMounted]);
 
-  // Zero-reload video looping via YouTube IFrame API postMessage.
+  // Listen to YouTube IFrame API events for Audio-Only controls and zero-reload looping.
   useEffect(() => {
-    if (!isIframeMounted || !loopEnabled) return;
+    if (!isIframeMounted) return;
+    let connected = false;
+    let tries = 0;
     const ping = window.setInterval(() => {
+      if (connected || tries >= 6) {
+        window.clearInterval(ping);
+        return;
+      }
+      tries += 1;
       iframeRef.current?.contentWindow?.postMessage(
         JSON.stringify({event: 'listening', id: 'tl-web-yt'}),
         '*'
       );
-    }, 2000);
+    }, 1000);
     const onMessage = (e: MessageEvent) => {
       if (e.source !== iframeRef.current?.contentWindow) return;
       try {
         const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-        if (data?.info?.playerState === 0) {
+        if (data) connected = true;
+        if (data?.event === 'onReady') {
           const cw = iframeRef.current?.contentWindow;
-          cw?.postMessage(JSON.stringify({event: 'command', func: 'seekTo', args: [0, true]}), '*');
-          cw?.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
+          const v = volumeRef.current;
+          if (v <= 0) {
+            cw?.postMessage(JSON.stringify({event: 'command', func: 'mute', args: []}), '*');
+            cw?.postMessage(JSON.stringify({event: 'command', func: 'setVolume', args: [0]}), '*');
+          } else {
+            cw?.postMessage(JSON.stringify({event: 'command', func: 'unMute', args: []}), '*');
+            cw?.postMessage(JSON.stringify({event: 'command', func: 'setVolume', args: [v]}), '*');
+          }
+          if (audioOnly) {
+            cw?.postMessage(
+              JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['tiny', 'small']}),
+              '*'
+            );
+            cw?.postMessage(
+              JSON.stringify({event: 'command', func: 'setPlaybackQuality', args: ['tiny']}),
+              '*'
+            );
+          }
+        }
+        if (typeof data?.info?.currentTime === 'number') {
+          setCurrentSeconds(Math.floor(data.info.currentTime));
+        }
+        if (typeof data?.info?.playerState === 'number') {
+          if (data.info.playerState === 1) setIsPlaying(true);
+          if (data.info.playerState === 2) setIsPlaying(false);
+          if (data.info.playerState === 0) {
+            setIsPlaying(false);
+            if (loopEnabled) {
+              const cw = iframeRef.current?.contentWindow;
+              cw?.postMessage(JSON.stringify({event: 'command', func: 'seekTo', args: [0, true]}), '*');
+              cw?.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
+              setIsPlaying(true);
+            }
+          }
         }
       } catch {
         // Ignore unrelated postMessage payloads.
@@ -131,7 +194,7 @@ export function WatchView({
       window.clearInterval(ping);
       window.removeEventListener('message', onMessage);
     };
-  }, [isIframeMounted, loopEnabled]);
+  }, [isIframeMounted, loopEnabled, audioOnly]);
 
   useEffect(() => {
     const updateViewport = () => {
@@ -252,7 +315,7 @@ export function WatchView({
         );
       } else {
         cw.postMessage(
-          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: [quality, quality]}),
+          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['small', quality]}),
           '*'
         );
         cw.postMessage(
@@ -267,6 +330,85 @@ export function WatchView({
         ? 'Resolution set to Auto (full range up to 1080p).'
         : `Requested ${label} (also selectable in player gear icon).`
     );
+  };
+
+  const formatTime = (totalSec: number): string => {
+    const safe = Math.max(0, Math.floor(totalSec));
+    const h = Math.floor(safe / 3600);
+    const m = Math.floor((safe % 3600) / 60);
+    const s = safe % 60;
+    return h > 0
+      ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+      : `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  const sendCommand = (func: string, args: unknown[] = []) => {
+    iframeRef.current?.contentWindow?.postMessage(
+      JSON.stringify({event: 'command', func, args}),
+      '*'
+    );
+  };
+
+  const handleToggleAudioOnly = () => {
+    const next = !audioOnly;
+    setAudioOnly(next);
+    if (next) {
+      setRotationMode('none');
+      sendCommand('setPlaybackQualityRange', ['tiny', 'small']);
+      sendCommand('setPlaybackQuality', ['tiny']);
+      onNotify('Audio Only on — video hidden & lowest quality stream.');
+    } else {
+      const q = settings.preferredQuality;
+      if (q === 'auto') {
+        sendCommand('setPlaybackQualityRange', ['small', 'highres']);
+      } else {
+        sendCommand('setPlaybackQualityRange', ['small', q]);
+        sendCommand('setPlaybackQuality', [q]);
+      }
+      onNotify('Switched back to video mode.');
+    }
+  };
+
+  const handleSeekBy = (delta: number) => {
+    const target = Math.max(0, currentSeconds + delta);
+    setCurrentSeconds(target);
+    sendCommand('seekTo', [target, true]);
+  };
+
+  const handleTogglePlayPause = () => {
+    if (isPlaying) {
+      sendCommand('pauseVideo');
+      setIsPlaying(false);
+    } else {
+      sendCommand('playVideo');
+      setIsPlaying(true);
+    }
+  };
+
+  const applyVolumeToPlayer = (level: number) => {
+    if (level <= 0) {
+      sendCommand('mute');
+      sendCommand('setVolume', [0]);
+    } else {
+      sendCommand('unMute');
+      sendCommand('setVolume', [level]);
+    }
+  };
+
+  const handleVolumeChange = (nextRaw: number) => {
+    const next = Math.max(0, Math.min(100, Math.round(nextRaw)));
+    if (next > 0) lastNonZeroVolumeRef.current = next;
+    onUpdateSettings({volume: next});
+    if (isIframeMounted) applyVolumeToPlayer(next);
+  };
+
+  const handleToggleMute = () => {
+    if (currentVolume > 0) {
+      lastNonZeroVolumeRef.current = currentVolume;
+      handleVolumeChange(0);
+    } else {
+      handleVolumeChange(lastNonZeroVolumeRef.current > 0 ? lastNonZeroVolumeRef.current : 100);
+    }
   };
 
   return (
@@ -299,11 +441,13 @@ export function WatchView({
               <>
                 <div
                   className={
-                    rotationMode !== 'none' && isPortraitViewport
-                      ? `shrink-0 ${
-                          rotationMode === 'landscape' ? 'rotate-90' : '-rotate-90'
-                        } h-[100vw] w-[100dvh]`
-                      : 'h-full w-full'
+                    audioOnly
+                      ? 'pointer-events-none absolute h-px w-px overflow-hidden opacity-0'
+                      : rotationMode !== 'none' && isPortraitViewport
+                        ? `shrink-0 ${
+                            rotationMode === 'landscape' ? 'rotate-90' : '-rotate-90'
+                          } h-[100vw] w-[100dvh]`
+                        : 'h-full w-full'
                   }
                 >
                   <iframe
@@ -318,7 +462,64 @@ export function WatchView({
                   />
                 </div>
 
-                {rotationMode !== 'none' && (
+                {audioOnly && (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#121215] px-6 text-center">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[#27272a] bg-[#18181b]">
+                      <Headphones className="h-5 w-5 text-[#ef4444]" aria-hidden="true" />
+                    </div>
+                    <div className="max-w-md space-y-1">
+                      <p className="text-[11px] font-semibold uppercase tracking-widest text-[#ef4444]">
+                        Audio Only
+                      </p>
+                      <p className="truncate text-sm font-semibold text-[#fafafa]">{video.title}</p>
+                      <p className="font-mono text-xs tabular-nums text-[#a1a1aa]">
+                        {formatTime(currentSeconds)}
+                      </p>
+                      <p className="text-xs text-[#71717a]">
+                        Video hidden · Lowest quality stream to save data &amp; battery
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSeekBy(-10)}
+                        className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-xs font-medium text-[#fafafa] hover:border-[#3f3f46] whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                        <span>10s</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleTogglePlayPause}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#ef4444] px-4 text-xs font-semibold text-[#fafafa] hover:bg-[#dc2626] whitespace-nowrap"
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        )}
+                        <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSeekBy(10)}
+                        className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-xs font-medium text-[#fafafa] hover:border-[#3f3f46] whitespace-nowrap"
+                      >
+                        <RotateCw className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                        <span>10s</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleAudioOnly}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-xs font-medium text-[#fafafa] hover:border-[#3f3f46] whitespace-nowrap"
+                      >
+                        <span>Video</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!audioOnly && rotationMode !== 'none' && (
                   <div className="fixed right-3 top-16 z-50 flex items-center gap-2 pt-safe">
                     <button
                       type="button"
@@ -417,6 +618,24 @@ export function WatchView({
             {isIframeMounted && (
               <button
                 type="button"
+                onClick={handleToggleAudioOnly}
+                className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  audioOnly
+                    ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                    : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                }`}
+              >
+                <Headphones
+                  className={`h-4 w-4 ${audioOnly ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                  aria-hidden="true"
+                />
+                <span>{audioOnly ? 'Video Mode' : 'Audio Only'}</span>
+              </button>
+            )}
+
+            {isIframeMounted && !audioOnly && (
+              <button
+                type="button"
                 onClick={() => setRotationMode('landscape')}
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
               >
@@ -429,11 +648,9 @@ export function WatchView({
               <button
                 type="button"
                 onClick={() => {
-                  setLoopEnabled((prev) => {
-                    const next = !prev;
-                    onNotify(next ? 'Loop enabled — video will repeat.' : 'Loop turned off.');
-                    return next;
-                  });
+                  const next = !loopEnabled;
+                  setLoopEnabled(next);
+                  onNotify(next ? 'Loop enabled — video will repeat.' : 'Loop turned off.');
                 }}
                 className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   loopEnabled
@@ -581,23 +798,67 @@ export function WatchView({
             </div>
           )}
 
-          <div className="space-y-2 rounded-xl border border-[#27272a] bg-[#121215] p-3">
-            <p className="text-xs font-semibold text-[#fafafa]">Video Resolution</p>
-            <div className="grid grid-cols-5 gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] p-1">
-              {QUALITY_OPTIONS.map((opt) => (
+          <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-3">
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-[#fafafa]">Video Resolution</p>
+              <div className="grid grid-cols-5 gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] p-1">
+                {QUALITY_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectQuality(opt.id)}
+                    className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                      settings.preferredQuality === opt.id
+                        ? 'bg-[#27272a] text-[#fafafa]'
+                        : 'text-[#a1a1aa] hover:text-[#fafafa]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2 border-t border-[#27272a] pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="tubelite-volume-slider" className="text-xs font-semibold text-[#fafafa]">
+                  Volume
+                </label>
+                <span className="font-mono text-xs tabular-nums text-[#a1a1aa]">
+                  {currentVolume === 0 ? 'Muted' : `${currentVolume}%`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => handleSelectQuality(opt.id)}
-                  className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                    settings.preferredQuality === opt.id
-                      ? 'bg-[#27272a] text-[#fafafa]'
-                      : 'text-[#a1a1aa] hover:text-[#fafafa]'
+                  onClick={handleToggleMute}
+                  aria-label={currentVolume === 0 ? 'Unmute audio' : 'Mute audio'}
+                  className={`flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                    currentVolume === 0
+                      ? 'border-[#ef4444]/60 bg-[#ef4444]/10 text-[#ef4444]'
+                      : 'border-[#27272a] bg-[#09090b] text-[#fafafa] hover:border-[#3f3f46]'
                   }`}
                 >
-                  {opt.label}
+                  {currentVolume === 0 ? (
+                    <VolumeX className="h-4 w-4" aria-hidden="true" />
+                  ) : currentVolume < 50 ? (
+                    <Volume1 className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Volume2 className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
-              ))}
+                <input
+                  id="tubelite-volume-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={currentVolume}
+                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                  aria-label="Audio volume"
+                  className="h-2 w-full cursor-pointer rounded-full bg-[#27272a] accent-[#ef4444]"
+                />
+              </div>
             </div>
           </div>
 

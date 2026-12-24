@@ -12,10 +12,13 @@ interface LibraryViewProps {
   onPlay: (video: VideoItem) => void;
   onToggleSave: (video: VideoItem) => void;
   onToggleQueue: (video: VideoItem) => void;
+  onRemoveSavedItem: (id: string) => void;
+  onClearSaved: () => void;
   onRemoveHistoryItem: (id: string) => void;
   onClearHistory: () => void;
   onCreateCollection: (name: string) => void;
   onDeleteCollection: (id: string) => void;
+  onClearCollection: (id: string) => void;
   onRemoveFromCollection: (collectionId: string, videoId: string) => void;
   onExportJson: () => void;
   onImportJson: (raw: string) => void;
@@ -32,10 +35,13 @@ export function LibraryView({
   onPlay,
   onToggleSave,
   onToggleQueue,
+  onRemoveSavedItem,
+  onClearSaved,
   onRemoveHistoryItem,
   onClearHistory,
   onCreateCollection,
   onDeleteCollection,
+  onClearCollection,
   onRemoveFromCollection,
   onExportJson,
   onImportJson,
@@ -44,7 +50,9 @@ export function LibraryView({
   const [filter, setFilter] = useState('');
   const [newCollectionName, setNewCollectionName] = useState('');
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [confirmClearSaved, setConfirmClearSaved] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [confirmClearFolder, setConfirmClearFolder] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const savedIds = useMemo(() => new Set(saved.map((v) => v.id)), [saved]);
@@ -154,7 +162,9 @@ export function LibraryView({
               type="button"
               onClick={() => {
                 setTab(item.id);
+                setConfirmClearSaved(false);
                 setConfirmClearHistory(false);
+                setConfirmClearFolder(false);
               }}
               className={`min-h-[38px] flex-1 rounded-lg px-3.5 text-xs font-semibold tabular-nums transition-colors sm:flex-none whitespace-nowrap shrink-0 ${
                 tab === item.id
@@ -190,37 +200,76 @@ export function LibraryView({
       </div>
 
       {tab === 'saved' && (
-        filteredSaved.length === 0 ? (
-          <div className="rounded-xl border border-[#27272a] bg-[#121215] px-5 py-12 text-center">
-            <p className="text-sm font-semibold text-[#fafafa]">
-              {saved.length === 0 ? 'No saved videos yet' : 'No saved videos match your filter'}
-            </p>
-            <p className="mt-1 text-xs text-[#a1a1aa]">
-              Tap the bookmark icon on any video to keep it handy offline.
-            </p>
-          </div>
-        ) : (
-          <div
-            className={
-              settings.thumbnailMode === 'off'
-                ? 'divide-y divide-[#27272a] border-t border-[#27272a]'
-                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
-            }
-          >
-            {filteredSaved.map((video) => (
-              <VideoCard
-                key={video.id}
-                video={video}
-                thumbnailMode={settings.thumbnailMode}
-                isSaved={true}
-                isQueued={queuedIds.has(video.id)}
-                onPlay={onPlay}
-                onToggleSave={onToggleSave}
-                onToggleQueue={onToggleQueue}
-              />
-            ))}
-          </div>
-        )
+        <div className="space-y-4">
+          {saved.length > 0 && (
+            <div className="flex items-center justify-end gap-2">
+              {confirmClearSaved ? (
+                <>
+                  <span className="text-xs text-[#fca5a5]">Clear all saved videos?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearSaved();
+                      setConfirmClearSaved(false);
+                    }}
+                    className="min-h-[36px] rounded-lg bg-[#ef4444] px-3 text-xs font-semibold text-[#fafafa] whitespace-nowrap shrink-0"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearSaved(false)}
+                    className="min-h-[36px] rounded-lg border border-[#27272a] px-3 text-xs text-[#a1a1aa] hover:text-[#fafafa] whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearSaved(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#121215] px-3 text-xs text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#ef4444] whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Clear All Saved</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {filteredSaved.length === 0 ? (
+            <div className="rounded-xl border border-[#27272a] bg-[#121215] px-5 py-12 text-center">
+              <p className="text-sm font-semibold text-[#fafafa]">
+                {saved.length === 0 ? 'No saved videos yet' : 'No saved videos match your filter'}
+              </p>
+              <p className="mt-1 text-xs text-[#a1a1aa]">
+                Tap the bookmark icon on any video to keep it handy offline.
+              </p>
+            </div>
+          ) : (
+            <div
+              className={
+                settings.thumbnailMode === 'off'
+                  ? 'divide-y divide-[#27272a] border-t border-[#27272a]'
+                  : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
+              }
+            >
+              {filteredSaved.map((video) => (
+                <VideoCard
+                  key={video.id}
+                  video={video}
+                  thumbnailMode={settings.thumbnailMode}
+                  isSaved={true}
+                  isQueued={queuedIds.has(video.id)}
+                  onPlay={onPlay}
+                  onToggleSave={onToggleSave}
+                  onToggleQueue={onToggleQueue}
+                  onRemove={() => onRemoveSavedItem(video.id)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {tab === 'history' && (
@@ -330,7 +379,10 @@ export function LibraryView({
                     <button
                       key={col.id}
                       type="button"
-                      onClick={() => setActiveCollectionId(col.id)}
+                      onClick={() => {
+                        setActiveCollectionId(col.id);
+                        setConfirmClearFolder(false);
+                      }}
                       className={`min-h-[40px] rounded-lg border px-3.5 text-xs font-semibold tabular-nums transition-colors whitespace-nowrap shrink-0 ${
                         isActive
                           ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
@@ -345,19 +397,55 @@ export function LibraryView({
 
               {selectedCollection && (
                 <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-4">
-                  <div className="flex items-center justify-between gap-2 border-b border-[#27272a] pb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272a] pb-3">
                     <h2 className="text-sm font-semibold text-[#fafafa]">{selectedCollection.name}</h2>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDeleteCollection(selectedCollection.id);
-                        setActiveCollectionId(null);
-                      }}
-                      className="inline-flex min-h-[34px] items-center gap-1.5 px-2 text-xs text-[#a1a1aa] hover:text-[#ef4444] whitespace-nowrap shrink-0"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Delete folder</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedCollection.videoIds.length > 0 && (
+                        confirmClearFolder ? (
+                          <>
+                            <span className="text-xs text-[#fca5a5]">Clear all videos in folder?</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClearCollection(selectedCollection.id);
+                                setConfirmClearFolder(false);
+                              }}
+                              className="min-h-[32px] rounded-lg bg-[#ef4444] px-2.5 text-xs font-semibold text-[#fafafa] whitespace-nowrap shrink-0"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearFolder(false)}
+                              className="min-h-[32px] rounded-lg border border-[#27272a] px-2.5 text-xs text-[#a1a1aa] hover:text-[#fafafa] whitespace-nowrap shrink-0"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearFolder(true)}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#27272a] px-2.5 text-xs text-[#a1a1aa] hover:border-[#3f3f46] hover:text-[#ef4444] whitespace-nowrap shrink-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Clear videos</span>
+                          </button>
+                        )
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteCollection(selectedCollection.id);
+                          setActiveCollectionId(null);
+                          setConfirmClearFolder(false);
+                        }}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 px-2 text-xs text-[#a1a1aa] hover:text-[#ef4444] whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Delete folder</span>
+                      </button>
+                    </div>
                   </div>
 
                   {collectionVideos.length === 0 ? (

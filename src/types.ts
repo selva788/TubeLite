@@ -27,6 +27,7 @@ export interface EfficiencySettings {
   dataSaverPreset: boolean;
   useStandardEmbed: boolean;
   preferredQuality: VideoQuality;
+  volume: number;
 }
 
 export interface StoredLibrary {
@@ -44,4 +45,5 @@ export const DEFAULT_SETTINGS: EfficiencySettings = {
   dataSaverPreset: true,
   useStandardEmbed: false,
   preferredQuality: 'auto',
+  volume: 100,
 };

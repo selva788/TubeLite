@@ -50,6 +50,12 @@ export function HomeView({
     }
   }, [focusInputSignal]);
 
+  useEffect(() => {
+    if (!lastQuery) {
+      setInputValue('');
+    }
+  }, [lastQuery]);
+
   const detectedId = parseYouTubeVideoId(inputValue);
 
   const handleSubmit = (e: FormEvent) => {

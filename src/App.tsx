@@ -42,6 +42,7 @@ export default function App() {
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const searchSeqRef = useRef(0);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -86,6 +87,17 @@ export default function App() {
     [view, previousView]
   );
 
+  const goHome = useCallback(() => {
+    searchSeqRef.current += 1;
+    setResults([]);
+    setLastQuery('');
+    setSearchError(null);
+    setIsSearching(false);
+    setIsIframeMounted(false);
+    setView('home');
+    window.scrollTo({top: 0, behavior: 'auto'});
+  }, []);
+
   const openVideo = useCallback(
     (video: VideoItem, mountImmediately = false) => {
       if (view !== 'watch') {
@@ -108,6 +120,7 @@ export default function App() {
       const query = rawQuery.trim();
       if (!query) return;
 
+      const requestSeq = ++searchSeqRef.current;
       setIsSearching(true);
       setSearchError(null);
       setLastQuery(query);
@@ -119,6 +132,7 @@ export default function App() {
           `/api/search?q=${encodeURIComponent(query)}&limit=${library.settings.resultCap}`
         );
         const data = (await res.json()) as {items?: VideoItem[]; error?: string};
+        if (requestSeq !== searchSeqRef.current) return;
         if (!res.ok) {
           throw new Error(data.error || 'Search failed. Try pasting a YouTube link directly.');
         }
@@ -128,6 +142,7 @@ export default function App() {
           recentQueries: recordRecentQuery(prev.recentQueries, query),
         }));
       } catch (err) {
+        if (requestSeq !== searchSeqRef.current) return;
         setResults([]);
         setSearchError(
           err instanceof Error
@@ -135,7 +150,9 @@ export default function App() {
             : 'Unable to reach search right now. Paste any YouTube link directly.'
         );
       } finally {
-        setIsSearching(false);
+        if (requestSeq === searchSeqRef.current) {
+          setIsSearching(false);
+        }
       }
     },
     [library.settings.resultCap]
@@ -190,27 +207,27 @@ export default function App() {
 
   const handleToggleSave = useCallback(
     (video: VideoItem) => {
+      const exists = library.saved.some((v) => v.id === video.id);
       setLibrary((prev) => {
-        const exists = prev.saved.some((v) => v.id === video.id);
-        const saved = exists
+        const saved = prev.saved.some((v) => v.id === video.id)
           ? prev.saved.filter((v) => v.id !== video.id)
           : [{...video, addedAt: Date.now()}, ...prev.saved];
-        notify(exists ? 'Removed from Saved.' : 'Saved to Library.');
         return {...prev, saved};
       });
+      notify(exists ? 'Removed from Saved.' : 'Saved to Library.');
     },
-    [notify]
+    [library.saved, notify]
   );
 
   const handleToggleQueue = useCallback(
     (video: VideoItem) => {
-      setQueue((prev) => {
-        const exists = prev.some((v) => v.id === video.id);
-        notify(exists ? 'Removed from Queue.' : 'Added to Queue.');
-        return exists ? prev.filter((v) => v.id !== video.id) : [...prev, video];
-      });
+      const exists = queue.some((v) => v.id === video.id);
+      setQueue((prev) =>
+        prev.some((v) => v.id === video.id) ? prev.filter((v) => v.id !== video.id) : [...prev, video]
+      );
+      notify(exists ? 'Removed from Queue.' : 'Added to Queue.');
     },
-    [notify]
+    [queue, notify]
   );
 
   const handleUpdateSettings = useCallback((patch: Partial<EfficiencySettings>) => {
@@ -221,28 +238,26 @@ export default function App() {
   }, []);
 
   const handleToggleDataSaverPreset = useCallback(() => {
-    setLibrary((prev) => {
-      const enable = !prev.settings.dataSaverPreset;
-      notify(enable ? 'Data Saver enabled.' : 'Data Saver disabled.');
-      return {
-        ...prev,
-        settings: enable
-          ? {
-              ...prev.settings,
-              thumbnailMode: 'low',
-              resultCap: 10,
-              autoUnloadOnHide: true,
-              dataSaverPreset: true,
-            }
-          : {
-              ...prev.settings,
-              thumbnailMode: 'standard',
-              resultCap: 20,
-              dataSaverPreset: false,
-            },
-      };
-    });
-  }, [notify]);
+    const enable = !library.settings.dataSaverPreset;
+    setLibrary((prev) => ({
+      ...prev,
+      settings: enable
+        ? {
+            ...prev.settings,
+            thumbnailMode: 'low',
+            resultCap: 10,
+            autoUnloadOnHide: true,
+            dataSaverPreset: true,
+          }
+        : {
+            ...prev.settings,
+            thumbnailMode: 'standard',
+            resultCap: 20,
+            dataSaverPreset: false,
+          },
+    }));
+    notify(enable ? 'Data Saver enabled.' : 'Data Saver disabled.');
+  }, [library.settings.dataSaverPreset, notify]);
 
   const handleCreateCollection = useCallback(
     (name: string, initialVideo?: VideoItem) => {
@@ -366,7 +381,7 @@ export default function App() {
         <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:h-14">
           <button
             type="button"
-            onClick={() => navigate('home')}
+            onClick={goHome}
             className="text-base font-semibold tracking-tight text-[#fafafa] transition-colors hover:text-[#ef4444] whitespace-nowrap shrink-0"
           >
             TubeLite
@@ -375,7 +390,7 @@ export default function App() {
           <nav className="hidden items-center gap-6 text-sm font-medium lg:flex" aria-label="Primary">
             <button
               type="button"
-              onClick={() => navigate('home')}
+              onClick={goHome}
               className={`border-b-2 py-1 transition-colors whitespace-nowrap shrink-0 ${
                 view === 'home' || view === 'watch'
                   ? 'border-[#ef4444] text-[#fafafa]'
@@ -489,15 +504,33 @@ export default function App() {
             onPlay={(video) => openVideo(video, false)}
             onToggleSave={handleToggleSave}
             onToggleQueue={handleToggleQueue}
-            onRemoveHistoryItem={(id) =>
-              setLibrary((prev) => ({...prev, history: prev.history.filter((h) => h.id !== id)}))
-            }
+            onRemoveSavedItem={(id) => {
+              setLibrary((prev) => ({...prev, saved: prev.saved.filter((v) => v.id !== id)}));
+              notify('Removed from Saved.');
+            }}
+            onClearSaved={() => {
+              setLibrary((prev) => ({...prev, saved: []}));
+              notify('All saved videos cleared.');
+            }}
+            onRemoveHistoryItem={(id) => {
+              setLibrary((prev) => ({...prev, history: prev.history.filter((h) => h.id !== id)}));
+              notify('Removed from History.');
+            }}
             onClearHistory={() => {
               setLibrary((prev) => ({...prev, history: []}));
               notify('History cleared.');
             }}
             onCreateCollection={(name) => handleCreateCollection(name)}
             onDeleteCollection={handleDeleteCollection}
+            onClearCollection={(collectionId) => {
+              setLibrary((prev) => ({
+                ...prev,
+                collections: prev.collections.map((col) =>
+                  col.id === collectionId ? {...col, videoIds: []} : col
+                ),
+              }));
+              notify('All videos cleared from folder.');
+            }}
             onRemoveFromCollection={handleRemoveFromCollection}
             onExportJson={handleExportJson}
             onImportJson={handleImportJson}
@@ -524,7 +557,7 @@ export default function App() {
         <div className="grid h-14 grid-cols-4 items-center">
           <button
             type="button"
-            onClick={() => navigate('home')}
+            onClick={goHome}
             className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 ${
               view === 'home' || view === 'watch' ? 'text-[#ef4444]' : 'text-[#a1a1aa]'
             }`}

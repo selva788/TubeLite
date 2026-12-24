@@ -8,10 +8,13 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Debug
 import android.os.Handler
@@ -28,6 +31,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -40,6 +44,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -88,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     private var lastQuery = ""
     private var isSearching = false
     private var searchError: String? = null
+    private var searchSeq = 0
     private var libraryFilter = ""
     private var selectedCollectionId: String? = null
 
@@ -103,10 +109,18 @@ class MainActivity : AppCompatActivity() {
     private var manualRotationMode = 0
     private var isManualFullscreen = false
     private var isAudioMiniActive = false
+    private var isAudioOnlyMode = false
     private var isPlayerPaused = false
     private var isLoopEnabled = false
     private var currentPlaybackSeconds = 0
     private var lastSavedSeconds = 0
+    private var audioOnlyTimeText: TextView? = null
+    private var audioOnlyPlayBtn: TextView? = null
+    private var lastNonZeroMediaVolume = -1
+    private var volumeSeekBar: SeekBar? = null
+    private var volumePercentText: TextView? = null
+    private var volumeMuteBtn: TextView? = null
+    private var isUpdatingVolumeUi = false
 
     // Sleep timer state (zero overhead when off).
     private var sleepEndAtMs = 0L
@@ -207,14 +221,48 @@ class MainActivity : AppCompatActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        activeWebView?.let { wv ->
+            wv.onResume()
+            wv.resumeTimers()
+        }
+        updateKeepScreenOn()
+        syncVolumeBarFromSystem()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val handled = super.onKeyDown(keyCode, event)
+        if (
+            keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            mainHandler.post { syncVolumeBarFromSystem() }
+        }
+        return handled
+    }
+
     override fun onStop() {
         super.onStop()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         saveCurrentResumePosition(force = true)
-        if (library.settings.autoUnloadOnHide && activeWebView != null) {
+        val keepForAudioOnly = isAudioOnlyMode && !isPlayerPaused
+        if (library.settings.autoUnloadOnHide && activeWebView != null && !keepForAudioOnly) {
             destroyPlayerWebView()
             if (currentTab == AppTab.WATCH) {
                 renderCurrentView()
             }
+        }
+    }
+
+    private fun updateKeepScreenOn() {
+        val shouldKeepOn = activeWebView != null && !isPlayerPaused && !isAudioMiniActive &&
+            !isAudioOnlyMode && dimOverlay.visibility != View.VISIBLE
+        if (shouldKeepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -293,7 +341,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cTextPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setOnClickListener { navigateTo(AppTab.HOME) }
+            setOnClickListener { goHome(keepMiniAudio = isAudioMiniActive) }
         }
         val badge = TextView(this).apply {
             text = "Standalone APK"
@@ -427,7 +475,7 @@ class MainActivity : AppCompatActivity() {
                 dp(56)
             )
         }
-        navHomeText = createNavTab("Home") { navigateTo(AppTab.HOME, keepMiniAudio = isAudioMiniActive) }
+        navHomeText = createNavTab("Home") { goHome(keepMiniAudio = isAudioMiniActive) }
         navLibraryText = createNavTab("Library") { navigateTo(AppTab.LIBRARY, keepMiniAudio = isAudioMiniActive) }
         navEfficiencyText = createNavTab("Efficiency") { navigateTo(AppTab.EFFICIENCY, keepMiniAudio = isAudioMiniActive) }
         val navPaste = createNavTab("Paste") { handleQuickPaste() }
@@ -551,6 +599,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             isAudioMiniActive = false
+            updateKeepScreenOn()
         }
         if (next != currentTab) {
             previousTab = if (currentTab == AppTab.WATCH) previousTab else currentTab
@@ -560,9 +609,19 @@ class MainActivity : AppCompatActivity() {
         contentScroll.scrollTo(0, 0)
     }
 
+    private fun goHome(keepMiniAudio: Boolean = false) {
+        searchSeq++
+        searchResults = emptyList()
+        lastQuery = ""
+        searchError = null
+        isSearching = false
+        navigateTo(AppTab.HOME, keepMiniAudio = keepMiniAudio)
+    }
+
     private fun parkWebViewForAudioMini() {
         val wv = activeWebView ?: return
         isAudioMiniActive = true
+        updateKeepScreenOn()
         (wv.parent as? ViewGroup)?.removeView(wv)
         audioHostContainer.removeAllViews()
         audioHostContainer.addView(
@@ -856,6 +915,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runSearch(query: String) {
+        val requestSeq = ++searchSeq
         isSearching = true
         searchError = null
         lastQuery = query
@@ -866,6 +926,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val results = YouTubeClient.searchVideos(query, library.settings.resultCap)
                 mainHandler.post {
+                    if (requestSeq != searchSeq) return@post
                     isSearching = false
                     searchResults = results
                     val updatedQueries = (listOf(query) + library.recentQueries.filterNot {
@@ -877,6 +938,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
+                    if (requestSeq != searchSeq) return@post
                     isSearching = false
                     searchResults = emptyList()
                     val reason = when (e) {
@@ -930,7 +992,7 @@ class MainActivity : AppCompatActivity() {
         if (activeWebView == null) return
         val sec = currentPlaybackSeconds
         if (sec < 5) return
-        if (force || kotlin.math.abs(sec - lastSavedSeconds) >= 8) {
+        if (force || (!isPlayerPaused && kotlin.math.abs(sec - lastSavedSeconds) >= 10)) {
             lastSavedSeconds = sec
             persistResumeForVideo(video.id, sec)
         }
@@ -1010,7 +1072,15 @@ class MainActivity : AppCompatActivity() {
 
         val resumeSec = video.resumeSeconds
         val currentWv = activeWebView
-        if (currentWv != null) {
+        audioOnlyTimeText = null
+        audioOnlyPlayBtn = null
+        if (currentWv != null && isAudioOnlyMode) {
+            // Park WebView in 1x1 invisible host so zero video frames are composited on GPU/screen.
+            (currentWv.parent as? ViewGroup)?.removeView(currentWv)
+            audioHostContainer.removeAllViews()
+            audioHostContainer.addView(currentWv, FrameLayout.LayoutParams(1, 1))
+            playerFrame.addView(buildAudioOnlyCard(video))
+        } else if (currentWv != null) {
             (currentWv.parent as? ViewGroup)?.removeView(currentWv)
             playerFrame.addView(
                 currentWv,
@@ -1143,7 +1213,17 @@ class MainActivity : AppCompatActivity() {
 
             val subCtrlRow = horizontalRow(topMarginDp = 8)
             subCtrlRow.addView(toggleChipButton(
-                if (isLoopEnabled) "Loop: On" else "Loop: Off",
+                if (isAudioOnlyMode) "Video Mode" else "Audio Only",
+                isAudioOnlyMode
+            ) {
+                toggleAudioOnlyMode()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(4), 0, dp(4), 0)
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(5) }
+            })
+            subCtrlRow.addView(toggleChipButton(
+                if (isLoopEnabled) "Loop: On" else "Loop",
                 isLoopEnabled
             ) {
                 isLoopEnabled = !isLoopEnabled
@@ -1151,19 +1231,25 @@ class MainActivity : AppCompatActivity() {
                 toast(if (isLoopEnabled) "Loop enabled — video will repeat." else "Loop turned off.")
                 renderCurrentView()
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(4), 0, dp(4), 0)
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(5) }
             })
             subCtrlRow.addView(secondaryButton("Sleep: ${formatSleepTimerLabel()}") {
                 showSleepTimerDialog()
             }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(4), 0, dp(4), 0)
                 layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                    if (queue.isNotEmpty()) marginEnd = dp(6)
+                    if (queue.isNotEmpty()) marginEnd = dp(5)
                 }
             })
             if (queue.isNotEmpty()) {
                 subCtrlRow.addView(primaryButton("Next ▶") {
                     playNextInQueue()
                 }.apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(4), 0, dp(4), 0)
                     layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
                 })
             }
@@ -1227,6 +1313,9 @@ class MainActivity : AppCompatActivity() {
                 renderCurrentView()
             }
         ))
+
+        // Native media volume bar directly below resolution selector
+        contentContainer.addView(buildVolumeControlRow(topMarginDp = 10))
 
         contentContainer.addView(
             mutedBody(
@@ -1307,6 +1396,7 @@ class MainActivity : AppCompatActivity() {
                     if (currentTab != AppTab.WATCH && activeWebView != null) {
                         updateMiniBar()
                     }
+                    audioOnlyTimeText?.text = YouTubeClient.formatSeconds(seconds)
                 }
             }
         }
@@ -1315,9 +1405,15 @@ class MainActivity : AppCompatActivity() {
         fun onPlayState(state: Int) {
             mainHandler.post {
                 when (state) {
-                    1 -> isPlayerPaused = false
+                    1 -> {
+                        isPlayerPaused = false
+                        audioOnlyPlayBtn?.text = "Pause"
+                        updateKeepScreenOn()
+                    }
                     2 -> {
                         isPlayerPaused = true
+                        audioOnlyPlayBtn?.text = "Play"
+                        updateKeepScreenOn()
                         saveCurrentResumePosition(force = true)
                     }
                     0 -> {
@@ -1329,6 +1425,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (sleepEndOfVideo) {
                             isPlayerPaused = true
+                            audioOnlyPlayBtn?.text = "Play"
                             cancelSleepTimer()
                             destroyPlayerWebView()
                             toast("Sleep timer finished — player unloaded.")
@@ -1337,14 +1434,18 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (isLoopEnabled) {
                             isPlayerPaused = false
+                            audioOnlyPlayBtn?.text = "Pause"
                             activeWebView?.evaluateJavascript(
                                 "window.tlSend && (window.tlSend('seekTo',[0,true]),window.tlSend('playVideo',[]));",
                                 null
                             )
+                            updateKeepScreenOn()
                             updateMiniBar()
                             return@post
                         }
                         isPlayerPaused = true
+                        audioOnlyPlayBtn?.text = "Play"
+                        updateKeepScreenOn()
                         if (queue.isNotEmpty()) {
                             playNextInQueue()
                             return@post
@@ -1352,6 +1453,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 updateMiniBar()
+            }
+        }
+
+        @JavascriptInterface
+        fun onPlayerError(code: Int) {
+            mainHandler.post {
+                val msg = when (code) {
+                    2 -> "Invalid video link."
+                    5 -> "Playback error in WebView. Tap Unload and retry."
+                    100 -> "Video was removed or is private."
+                    101, 150 -> "This video blocks embedded playback. Try Browser or VPN switch."
+                    else -> "Player error ($code). Tap Unload and retry."
+                }
+                toast(msg)
             }
         }
     }
@@ -1362,7 +1477,109 @@ class MainActivity : AppCompatActivity() {
         isPlayerPaused = !isPlayerPaused
         wv.evaluateJavascript("window.tlSend && window.tlSend('$cmd');", null)
         if (isPlayerPaused) saveCurrentResumePosition(force = true)
+        audioOnlyPlayBtn?.text = if (isPlayerPaused) "Play" else "Pause"
+        updateKeepScreenOn()
         updateMiniBar()
+    }
+
+    private fun seekBySeconds(delta: Int) {
+        val wv = activeWebView ?: return
+        val target = (currentPlaybackSeconds + delta).coerceAtLeast(0)
+        currentPlaybackSeconds = target
+        audioOnlyTimeText?.text = YouTubeClient.formatSeconds(target)
+        wv.evaluateJavascript("window.tlSend && window.tlSend('seekTo',[$target,true]);", null)
+    }
+
+    private fun toggleAudioOnlyMode() {
+        if (activeWebView == null) return
+        if (isManualFullscreen) exitManualRotation(resetOrientation = true)
+        isAudioOnlyMode = !isAudioOnlyMode
+        activeWebView?.evaluateJavascript("window.tlSetAudioOnly && window.tlSetAudioOnly($isAudioOnlyMode);", null)
+        updateKeepScreenOn()
+        toast(
+            if (isAudioOnlyMode) "Audio Only on — video hidden & lowest quality."
+            else "Switched back to video mode."
+        )
+        renderCurrentView()
+    }
+
+    private fun buildAudioOnlyCard(video: VideoItem): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(cSurface)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+
+            addView(TextView(this@MainActivity).apply {
+                text = "AUDIO ONLY"
+                setTextColor(cAccent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                letterSpacing = 0.08f
+                gravity = Gravity.CENTER
+            })
+
+            addView(TextView(this@MainActivity).apply {
+                text = video.title
+                setTextColor(cTextPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, dp(2))
+            })
+
+            val tView = TextView(this@MainActivity).apply {
+                text = YouTubeClient.formatSeconds(currentPlaybackSeconds)
+                setTextColor(cTextMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+                gravity = Gravity.CENTER
+            }
+            audioOnlyTimeText = tView
+            addView(tView)
+
+            addView(TextView(this@MainActivity).apply {
+                text = "Video hidden · Lowest quality stream"
+                setTextColor(cTextDim)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(2), 0, dp(10))
+            })
+
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            row.addView(secondaryButton("-10s") { seekBySeconds(-10) }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(58), dp(36)).apply { marginEnd = dp(6) }
+            })
+            val pp = primaryButton(if (isPlayerPaused) "Play" else "Pause") {
+                togglePlayPause()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(76), dp(36)).apply { marginEnd = dp(6) }
+            }
+            audioOnlyPlayBtn = pp
+            row.addView(pp)
+            row.addView(secondaryButton("+10s") { seekBySeconds(10) }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(58), dp(36)).apply { marginEnd = dp(6) }
+            })
+            row.addView(secondaryButton("Video") {
+                toggleAudioOnlyMode()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
+            })
+            addView(row)
+        }
     }
 
     private fun formatSleepTimerLabel(): String {
@@ -1416,17 +1633,15 @@ class MainActivity : AppCompatActivity() {
         currentPlaybackSeconds = startSeconds.coerceAtLeast(0)
         lastSavedSeconds = currentPlaybackSeconds
 
-        val wv = WebView(applicationContext).apply {
+        val wv = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
-            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            // Standard HTTP caching prevents re-downloading player scripts and media segments (fixes buffering).
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.setSupportZoom(false)
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            // Desktop UA prevents YouTube's embed player from hiding 1080p on narrow portrait screens.
-            settings.userAgentString =
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             addJavascriptInterface(PlayerJsBridge(), "TubeLiteBridge")
 
             val cm = CookieManager.getInstance()
@@ -1440,11 +1655,36 @@ class MainActivity : AppCompatActivity() {
                     request: WebResourceRequest?
                 ): Boolean {
                     val host = request?.url?.host?.lowercase().orEmpty()
-                    if (host.endsWith("youtube-nocookie.com") || host.endsWith("youtube.com") || host.endsWith("google.com")) {
+                    if (host.endsWith("youtube-nocookie.com") ||
+                        host.endsWith("youtube.com") ||
+                        host.endsWith("google.com") ||
+                        host.endsWith("googlevideo.com") ||
+                        host.endsWith("ytimg.com") ||
+                        host.endsWith("gstatic.com") ||
+                        host.endsWith("googleapis.com")
+                    ) {
                         return false
                     }
                     request?.url?.let { uri ->
                         runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                    return true
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    // Recover cleanly if low RAM kills the Chromium renderer instead of crashing TubeLite.
+                    val crashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail?.didCrash() == true
+                    mainHandler.post {
+                        saveCurrentResumePosition(force = true)
+                        destroyPlayerWebView()
+                        toast(
+                            if (crashed) "Video player recovered from a crash. Tap Play to resume."
+                            else "Player freed due to low memory. Tap Play to resume."
+                        )
+                        renderCurrentView()
                     }
                     return true
                 }
@@ -1505,6 +1745,7 @@ class MainActivity : AppCompatActivity() {
                     var f = document.getElementById('tl-yt');
                     var preferredQ = '${selectedQuality.key}';
                     var loopOn = $isLoopEnabled;
+                    var audioOnlyOn = $isAudioOnlyMode;
                     var appliedOnce = false;
                     window.tlSend = function(cmd, args){
                       if(!f || !f.contentWindow) return;
@@ -1513,24 +1754,50 @@ class MainActivity : AppCompatActivity() {
                     window.tlSetLoop = function(enabled){
                       loopOn = !!enabled;
                     };
-                    window.tlSetQuality = function(q){
-                      preferredQ = q || 'auto';
+                    window.tlApplyQuality = function(){
                       if(!f || !f.contentWindow) return;
-                      if(preferredQ === 'auto'){
+                      if(audioOnlyOn){
+                        window.tlSend('setPlaybackQualityRange', ['tiny', 'small']);
+                        window.tlSend('setPlaybackQuality', ['tiny']);
+                      } else if(preferredQ === 'auto'){
                         window.tlSend('setPlaybackQualityRange', ['small', 'highres']);
                       } else {
-                        window.tlSend('setPlaybackQualityRange', [preferredQ, preferredQ]);
+                        // Allow smooth ABR step-down on slow networks instead of stalling/buffering forever.
+                        window.tlSend('setPlaybackQualityRange', ['small', preferredQ]);
                         window.tlSend('setPlaybackQuality', [preferredQ]);
                       }
                     };
-                    setInterval(function(){
-                      if(!f || !f.contentWindow) return;
+                    window.tlSetAudioOnly = function(enabled){
+                      audioOnlyOn = !!enabled;
+                      window.tlApplyQuality();
+                    };
+                    window.tlSetQuality = function(q){
+                      preferredQ = q || 'auto';
+                      window.tlApplyQuality();
+                    };
+                    var handshakeTries = 0;
+                    var connected = false;
+                    function sendListening(){
+                      if(!f || !f.contentWindow || connected || handshakeTries >= 6) return;
+                      handshakeTries++;
                       f.contentWindow.postMessage(JSON.stringify({event:'listening',id:'tl-yt'}),'*');
-                    }, 2000);
+                    }
+                    f.addEventListener('load', function(){
+                      sendListening();
+                      var timer = setInterval(function(){
+                        if(connected || handshakeTries >= 6){ clearInterval(timer); return; }
+                        sendListening();
+                      }, 1000);
+                    });
                     window.addEventListener('message', function(e){
                       try {
                         var data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
                         if(!data) return;
+                        connected = true;
+                        if(data.event === 'onError' && window.TubeLiteBridge){
+                          window.TubeLiteBridge.onPlayerError(typeof data.info === 'number' ? data.info : -1);
+                          return;
+                        }
                         if(data.event === 'onReady' && preferredQ !== 'auto'){
                           window.tlSetQuality(preferredQ);
                         }
@@ -1560,6 +1827,7 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
         wv.loadDataWithBaseURL("https://$embedHost", embedHtml, "text/html", "UTF-8", null)
         activeWebView = wv
+        updateKeepScreenOn()
         updateMiniBar()
     }
 
@@ -1593,6 +1861,149 @@ class MainActivity : AppCompatActivity() {
             }
             addView(row)
         }
+    }
+
+    private fun buildVolumeControlRow(
+        topMarginDp: Int = 0,
+        bottomMarginDp: Int = 0
+    ): LinearLayout {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        if (currentVol > 0) {
+            lastNonZeroMediaVolume = currentVol
+        }
+
+        val percentTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(cTextMuted)
+        }
+        val muteBtn = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(38)
+            ).apply { marginEnd = dp(10) }
+        }
+        val seekBar = SeekBar(this).apply {
+            max = maxVol
+            progress = currentVol
+            progressTintList = ColorStateList.valueOf(cAccent)
+            thumbTintList = ColorStateList.valueOf(cAccent)
+            progressBackgroundTintList = ColorStateList.valueOf(cHairline)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+        }
+
+        volumeSeekBar = seekBar
+        volumePercentText = percentTv
+        volumeMuteBtn = muteBtn
+
+        applyVolumeUiLabels(currentVol, maxVol, percentTv, muteBtn)
+
+        muteBtn.setOnClickListener {
+            val now = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+            val target = if (now > 0) {
+                lastNonZeroMediaVolume = now
+                0
+            } else {
+                val restore = if (lastNonZeroMediaVolume > 0) lastNonZeroMediaVolume else (maxVol / 2).coerceAtLeast(1)
+                restore.coerceIn(1, maxVol)
+            }
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            isUpdatingVolumeUi = true
+            seekBar.progress = target
+            isUpdatingVolumeUi = false
+            applyVolumeUiLabels(target, maxVol, percentTv, muteBtn)
+        }
+
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (isUpdatingVolumeUi) return
+                val clamped = progress.coerceIn(0, maxVol)
+                if (fromUser) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+                }
+                if (clamped > 0) {
+                    lastNonZeroMediaVolume = clamped
+                }
+                applyVolumeUiLabels(clamped, maxVol, percentTv, muteBtn)
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(cSurface, cHairline, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(topMarginDp)
+                bottomMargin = dp(bottomMarginDp)
+            }
+            val header = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+                addView(TextView(this@MainActivity).apply {
+                    text = "Volume"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    setTextColor(cTextPrimary)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(percentTv)
+            }
+            val controls = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(muteBtn)
+                addView(seekBar)
+            }
+            addView(header)
+            addView(controls)
+        }
+    }
+
+    private fun applyVolumeUiLabels(vol: Int, maxVol: Int, percentTv: TextView, muteBtn: TextView) {
+        val pct = Math.round(vol * 100f / maxVol.coerceAtLeast(1))
+        val muted = vol <= 0
+        percentTv.text = if (muted) "Muted" else "$pct%"
+        muteBtn.text = if (muted) "Unmute" else "Mute"
+        muteBtn.setTextColor(if (muted) cAccent else cTextPrimary)
+        muteBtn.background = roundedBox(
+            fillColor = if (muted) cDangerBg else cCanvas,
+            strokeColor = if (muted) cAccent else cHairline,
+            radiusDp = 8
+        )
+    }
+
+    private fun syncVolumeBarFromSystem() {
+        val sb = volumeSeekBar ?: return
+        val percentTv = volumePercentText ?: return
+        val muteBtn = volumeMuteBtn ?: return
+        if (!sb.isAttachedToWindow) return
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        if (currentVol > 0) {
+            lastNonZeroMediaVolume = currentVol
+        }
+        isUpdatingVolumeUi = true
+        sb.max = maxVol
+        sb.progress = currentVol
+        isUpdatingVolumeUi = false
+        applyVolumeUiLabels(currentVol, maxVol, percentTv, muteBtn)
     }
 
     private fun applyRequestedOrientation(mode: Int) {
@@ -1691,7 +2102,10 @@ class MainActivity : AppCompatActivity() {
         exitManualRotation(resetOrientation = false)
         exitFullscreen()
         isAudioMiniActive = false
+        isAudioOnlyMode = false
         isPlayerPaused = false
+        audioOnlyTimeText = null
+        audioOnlyPlayBtn = null
         manualRotationMode = 0
         if (::audioHostContainer.isInitialized) {
             audioHostContainer.removeAllViews()
@@ -1707,6 +2121,7 @@ class MainActivity : AppCompatActivity() {
         if (::miniBar.isInitialized) {
             miniBar.visibility = View.GONE
         }
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (wv == null) return
         (wv.parent as? ViewGroup)?.removeView(wv)
         wv.removeJavascriptInterface("TubeLiteBridge")
@@ -1885,7 +2300,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun hideDimScreen() {
         dimOverlay.visibility = View.GONE
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateKeepScreenOn()
     }
 
     // ----------------------------- LIBRARY -----------------------------
@@ -1954,13 +2369,39 @@ class MainActivity : AppCompatActivity() {
         val q = libraryFilter.lowercase()
         when (currentLibraryTab) {
             LibraryTab.SAVED -> {
+                if (library.saved.isNotEmpty()) {
+                    contentContainer.addView(secondaryButton("Clear All Saved") {
+                        AlertDialog.Builder(this)
+                            .setTitle("Clear all saved videos?")
+                            .setPositiveButton("Clear") { _, _ ->
+                                library = library.copy(saved = emptyList())
+                                store.save(library)
+                                toast("All saved videos cleared.")
+                                renderCurrentView()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            dp(38)
+                        ).apply { bottomMargin = dp(10) }
+                    })
+                }
                 val items = library.saved.filter {
                     q.isEmpty() || it.title.lowercase().contains(q) || it.channel.lowercase().contains(q)
                 }
                 if (items.isEmpty()) {
                     contentContainer.addView(infoCard("No saved videos yet", "Tap Save on any video to keep it here offline."))
                 } else {
-                    items.forEach { contentContainer.addView(createVideoCard(it)) }
+                    items.forEach { v ->
+                        contentContainer.addView(createVideoCard(v, onRemove = {
+                            library = library.copy(saved = library.saved.filterNot { it.id == v.id })
+                            store.save(library)
+                            toast("Removed from Saved.")
+                            renderCurrentView()
+                        }))
+                    }
                 }
             }
             LibraryTab.HISTORY -> {
@@ -1993,6 +2434,7 @@ class MainActivity : AppCompatActivity() {
                         contentContainer.addView(createVideoCard(v, onRemove = {
                             library = library.copy(history = library.history.filterNot { it.id == v.id })
                             store.save(library)
+                            toast("Removed from History.")
                             renderCurrentView()
                         }))
                     }
@@ -2058,7 +2500,30 @@ class MainActivity : AppCompatActivity() {
 
                     val lookup = (library.history + library.saved).associateBy { it.id }
                     val videos = selected.videoIds.mapNotNull { lookup[it] }
-                    contentContainer.addView(dangerButton("Delete Folder \"${selected.name}\"") {
+                    val folderActRow = horizontalRow(bottomMarginDp = 10)
+                    if (selected.videoIds.isNotEmpty()) {
+                        folderActRow.addView(secondaryButton("Clear Videos") {
+                            AlertDialog.Builder(this)
+                                .setTitle("Clear all videos from \"${selected.name}\"?")
+                                .setPositiveButton("Clear") { _, _ ->
+                                    val updated = library.collections.map {
+                                        if (it.id == selected.id) it.copy(videoIds = emptyList()) else it
+                                    }
+                                    library = library.copy(collections = updated)
+                                    store.save(library)
+                                    toast("All videos cleared from folder.")
+                                    renderCurrentView()
+                                }
+                                .setNegativeButton("Cancel", null)
+                                .show()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                dp(38)
+                            ).apply { marginEnd = dp(8) }
+                        })
+                    }
+                    folderActRow.addView(dangerButton("Delete Folder \"${selected.name}\"") {
                         library = library.copy(collections = library.collections.filterNot { it.id == selected.id })
                         selectedCollectionId = null
                         store.save(library)
@@ -2068,8 +2533,9 @@ class MainActivity : AppCompatActivity() {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             dp(38)
-                        ).apply { bottomMargin = dp(10) }
+                        )
                     })
+                    contentContainer.addView(folderActRow)
 
                     if (videos.isEmpty()) {
                         contentContainer.addView(mutedBody("No videos in this folder yet."))

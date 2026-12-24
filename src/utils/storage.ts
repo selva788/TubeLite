@@ -96,6 +96,10 @@ export function sanitizeImportedLibrary(raw: unknown): Partial<StoredLibrary> | 
         s.preferredQuality === 'small'
           ? s.preferredQuality
           : DEFAULT_SETTINGS.preferredQuality,
+      volume:
+        typeof s.volume === 'number' && Number.isFinite(s.volume)
+          ? Math.max(0, Math.min(100, Math.round(s.volume)))
+          : DEFAULT_SETTINGS.volume,
     };
   }
   return out;
