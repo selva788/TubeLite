@@ -10,14 +10,23 @@ import {
   Moon,
   Play,
   Power,
+  Repeat,
   RotateCw,
   Trash2,
   X,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
-import type {Collection, EfficiencySettings, VideoItem} from '../types';
+import type {Collection, EfficiencySettings, VideoItem, VideoQuality} from '../types';
 import {getFacadePosterUrl} from '../utils/youtube';
 import {VideoCard} from './VideoCard';
+
+const QUALITY_OPTIONS: Array<{id: VideoQuality; label: string}> = [
+  {id: 'auto', label: 'Auto'},
+  {id: 'hd1080', label: '1080p'},
+  {id: 'hd720', label: '720p'},
+  {id: 'large', label: '480p'},
+  {id: 'small', label: '240p'},
+];
 
 interface WatchViewProps {
   video: VideoItem;
@@ -36,6 +45,7 @@ interface WatchViewProps {
   onClearQueue: () => void;
   onAddToCollection: (collectionId: string, video: VideoItem) => void;
   onCreateCollectionWithVideo: (name: string, video: VideoItem) => void;
+  onUpdateSettings: (patch: Partial<EfficiencySettings>) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -60,11 +70,13 @@ export function WatchView({
   onClearQueue,
   onAddToCollection,
   onCreateCollectionWithVideo,
+  onUpdateSettings,
   onNotify,
 }: WatchViewProps) {
   const [posterFailed, setPosterFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isDimmed, setIsDimmed] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(false);
   const [showCollections, setShowCollections] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   // In-app rotation independent of phone auto-rotate setting.
@@ -73,6 +85,7 @@ export function WatchView({
     typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
   );
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const queuedIds = new Set(queue.map((q) => q.id));
   const isCurrentQueued = queuedIds.has(video.id);
@@ -90,6 +103,35 @@ export function WatchView({
       setRotationMode('none');
     }
   }, [isIframeMounted]);
+
+  // Zero-reload video looping via YouTube IFrame API postMessage.
+  useEffect(() => {
+    if (!isIframeMounted || !loopEnabled) return;
+    const ping = window.setInterval(() => {
+      iframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({event: 'listening', id: 'tl-web-yt'}),
+        '*'
+      );
+    }, 2000);
+    const onMessage = (e: MessageEvent) => {
+      if (e.source !== iframeRef.current?.contentWindow) return;
+      try {
+        const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        if (data?.info?.playerState === 0) {
+          const cw = iframeRef.current?.contentWindow;
+          cw?.postMessage(JSON.stringify({event: 'command', func: 'seekTo', args: [0, true]}), '*');
+          cw?.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
+        }
+      } catch {
+        // Ignore unrelated postMessage payloads.
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.clearInterval(ping);
+      window.removeEventListener('message', onMessage);
+    };
+  }, [isIframeMounted, loopEnabled]);
 
   useEffect(() => {
     const updateViewport = () => {
@@ -196,7 +238,36 @@ export function WatchView({
   };
 
   const embedHost = settings.useStandardEmbed ? 'www.youtube.com' : 'www.youtube-nocookie.com';
-  const embedUrl = `https://${embedHost}/embed/${video.id}?autoplay=1&rel=0&modestbranding=1&playsinline=1`;
+  const vqParam = settings.preferredQuality !== 'auto' ? `&vq=${settings.preferredQuality}` : '';
+  const embedUrl = `https://${embedHost}/embed/${video.id}?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1${vqParam}`;
+
+  const handleSelectQuality = (quality: VideoQuality) => {
+    onUpdateSettings({preferredQuality: quality});
+    const cw = iframeRef.current?.contentWindow;
+    if (cw) {
+      if (quality === 'auto') {
+        cw.postMessage(
+          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['small', 'highres']}),
+          '*'
+        );
+      } else {
+        cw.postMessage(
+          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: [quality, quality]}),
+          '*'
+        );
+        cw.postMessage(
+          JSON.stringify({event: 'command', func: 'setPlaybackQuality', args: [quality]}),
+          '*'
+        );
+      }
+    }
+    const label = QUALITY_OPTIONS.find((q) => q.id === quality)?.label ?? quality;
+    onNotify(
+      quality === 'auto'
+        ? 'Resolution set to Auto (full range up to 1080p).'
+        : `Requested ${label} (also selectable in player gear icon).`
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -236,7 +307,8 @@ export function WatchView({
                   }
                 >
                   <iframe
-                    key={video.id}
+                    ref={iframeRef}
+                    key={`${video.id}_${settings.preferredQuality}`}
                     src={embedUrl}
                     title={video.title}
                     className="h-full w-full border-0"
@@ -247,7 +319,7 @@ export function WatchView({
                 </div>
 
                 {rotationMode !== 'none' && (
-                  <div className="fixed right-3 top-3 z-50 flex items-center gap-2 pt-safe">
+                  <div className="fixed right-3 top-16 z-50 flex items-center gap-2 pt-safe">
                     <button
                       type="button"
                       onClick={() =>
@@ -350,6 +422,30 @@ export function WatchView({
               >
                 <RotateCw className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
                 <span>Rotate</span>
+              </button>
+            )}
+
+            {isIframeMounted && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoopEnabled((prev) => {
+                    const next = !prev;
+                    onNotify(next ? 'Loop enabled — video will repeat.' : 'Loop turned off.');
+                    return next;
+                  });
+                }}
+                className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  loopEnabled
+                    ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                    : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                }`}
+              >
+                <Repeat
+                  className={`h-4 w-4 ${loopEnabled ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                  aria-hidden="true"
+                />
+                <span>{loopEnabled ? 'Loop: On' : 'Loop'}</span>
               </button>
             )}
 
@@ -485,9 +581,29 @@ export function WatchView({
             </div>
           )}
 
+          <div className="space-y-2 rounded-xl border border-[#27272a] bg-[#121215] p-3">
+            <p className="text-xs font-semibold text-[#fafafa]">Video Resolution</p>
+            <div className="grid grid-cols-5 gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] p-1">
+              {QUALITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleSelectQuality(opt.id)}
+                  className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                    settings.preferredQuality === opt.id
+                      ? 'bg-[#27272a] text-[#fafafa]'
+                      : 'text-[#a1a1aa] hover:text-[#fafafa]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <p className="text-xs leading-relaxed text-[#71717a]">
-            Tip: Inside the player gear icon, pick <span className="text-[#a1a1aa]">480p</span> or{' '}
-            <span className="text-[#a1a1aa]">360p</span> to cut streaming data by up to 80% compared to 1080p.
+            Tip: Resolution supports <span className="text-[#a1a1aa]">Auto, 1080p, 720p, 480p, and 240p</span>{' '}
+            (you can also switch inside the player gear icon).
             {settings.autoUnloadOnHide && ' Auto-unload frees the iframe when you leave this tab or lock your phone.'}{' '}
             On a VPN and seeing a bot check?{' '}
             <a

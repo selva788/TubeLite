@@ -48,6 +48,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+          globIgnores: ['**/assets/aistudio/**'],
           // Intentionally do NOT cache video streams or unbounded thumbnails to protect low-RAM / small-storage devices.
           runtimeCaching: [
             {

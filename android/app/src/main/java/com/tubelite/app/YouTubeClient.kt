@@ -17,7 +17,12 @@ object YouTubeClient {
     private val ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
     private val PLAYLIST_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,64}$")
     private val URL_IN_TEXT_REGEX = Regex("https?://\\S+")
-    private const val TIMEOUT_MS = 9000
+    private const val TIMEOUT_MS = 10000
+
+    private const val MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 11; POCO M2 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Mobile Safari/537.36"
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     fun formatSeconds(totalSec: Int): String {
         val safe = totalSec.coerceAtLeast(0)
@@ -155,23 +160,34 @@ object YouTubeClient {
     }
 
     fun searchVideos(query: String, limit: Int): List<VideoItem> {
+        val safeLimit = limit.coerceIn(1, 30)
         val encoded = URLEncoder.encode(query.trim().take(120), "UTF-8")
         val url = "https://www.youtube.com/results?search_query=$encoded&sp=EgIQAQ%3D%3D"
-        val html = httpGet(
-            url,
-            headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 11; POCO M2 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Mobile Safari/537.36",
-                "Accept-Language" to "en-US,en;q=0.9",
-                "Cookie" to "CONSENT=YES+1"
-            )
-        )
-        val initialJson = extractInitialDataJson(html)
-            ?: throw IllegalStateException("Could not parse YouTube search results.")
-        val root = JSONObject(initialJson)
-        val out = ArrayList<VideoItem>(limit)
-        val seen = HashSet<String>()
-        collectVideoRenderers(root, out, seen, limit.coerceIn(1, 30))
-        return out
+
+        // Try mobile HTML first (~520 KB, ~2.5x lighter than desktop) and decode hex-escaped ytInitialData.
+        var lastError: Exception? = null
+        for (ua in listOf(MOBILE_UA, DESKTOP_UA)) {
+            try {
+                val html = httpGet(
+                    url,
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Accept-Language" to "en-US,en;q=0.9",
+                        "Cookie" to "CONSENT=YES+1"
+                    )
+                )
+                val initialJson = extractInitialDataJson(html)
+                    ?: throw IllegalStateException("Could not parse YouTube search results.")
+                val root = JSONObject(initialJson)
+                val out = ArrayList<VideoItem>(safeLimit)
+                val seen = HashSet<String>()
+                collectVideoRenderers(root, out, seen, safeLimit)
+                if (out.isNotEmpty()) return out
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("No videos found.")
     }
 
     private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap()): String {
@@ -180,7 +196,7 @@ object YouTubeClient {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
             instanceFollowRedirects = true
-            setRequestProperty("Accept", "*/*")
+            setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*;q=0.8")
             for ((k, v) in headers) setRequestProperty(k, v)
         }
         try {
@@ -203,36 +219,101 @@ object YouTubeClient {
         }
     }
 
+    private fun decodeJsStringLiteral(html: String, quoteStartIndex: Int, quoteChar: Char): String {
+        val sb = StringBuilder(65536)
+        var i = quoteStartIndex + 1
+        val n = html.length
+        while (i < n) {
+            val ch = html[i]
+            if (ch == '\\') {
+                if (i + 1 >= n) break
+                val next = html[i + 1]
+                when {
+                    next == 'x' && i + 3 < n -> {
+                        val hex = html.substring(i + 2, i + 4).toIntOrNull(16)
+                        if (hex != null) {
+                            sb.append(hex.toChar())
+                            i += 4
+                        } else {
+                            sb.append('\\').append(next)
+                            i += 2
+                        }
+                    }
+                    next == 'u' && i + 5 < n -> {
+                        val hex = html.substring(i + 2, i + 6).toIntOrNull(16)
+                        if (hex != null) {
+                            sb.append(hex.toChar())
+                            i += 6
+                        } else {
+                            sb.append('\\').append(next)
+                            i += 2
+                        }
+                    }
+                    next == '\'' || next == '"' || next == '\\' -> {
+                        sb.append(next)
+                        i += 2
+                    }
+                    else -> {
+                        // Preserve JSON escapes like \n, \r, \t, \/ verbatim inside JSON strings.
+                        sb.append('\\').append(next)
+                        i += 2
+                    }
+                }
+            } else if (ch == quoteChar) {
+                break
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
     private fun extractInitialDataJson(html: String): String? {
         val markers = listOf("var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = ")
         for (marker in markers) {
-            val idx = html.indexOf(marker)
-            if (idx == -1) continue
-            val start = html.indexOf('{', idx + marker.length)
-            if (start == -1) continue
-            var depth = 0
-            var inString = false
-            var escaped = false
-            for (i in start until html.length) {
-                val ch = html[i]
-                if (inString) {
-                    if (escaped) {
-                        escaped = false
-                    } else if (ch == '\\') {
-                        escaped = true
-                    } else if (ch == '"') {
-                        inString = false
+            var searchFrom = 0
+            while (true) {
+                val idx = html.indexOf(marker, searchFrom)
+                if (idx == -1) break
+                var p = idx + marker.length
+                while (p < html.length && html[p].isWhitespace()) p++
+                if (p >= html.length) break
+
+                val first = html[p]
+                // Mobile YouTube emits ytInitialData as a hex-escaped single/double-quoted JS string literal.
+                if (first == '\'' || first == '"') {
+                    val decoded = decodeJsStringLiteral(html, p, first).trim()
+                    if (decoded.startsWith('{') && decoded.endsWith('}')) {
+                        return decoded
                     }
-                    continue
-                }
-                when (ch) {
-                    '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) return html.substring(start, i + 1)
+                } else if (first == '{') {
+                    var depth = 0
+                    var inString = false
+                    var escaped = false
+                    for (i in p until html.length) {
+                        val ch = html[i]
+                        if (inString) {
+                            if (escaped) {
+                                escaped = false
+                            } else if (ch == '\\') {
+                                escaped = true
+                            } else if (ch == '"') {
+                                inString = false
+                            }
+                            continue
+                        }
+                        when (ch) {
+                            '"' -> inString = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) return html.substring(p, i + 1)
+                            }
+                        }
                     }
                 }
+                searchFrom = p + 1
             }
         }
         return null
@@ -275,11 +356,12 @@ object YouTubeClient {
             return
         }
 
-        val vr = node.optJSONObject("videoRenderer")
+        // Desktop uses videoRenderer; mobile HTML uses videoWithContextRenderer.
+        val vr = node.optJSONObject("videoRenderer") ?: node.optJSONObject("videoWithContextRenderer")
         if (vr != null) {
             val id = vr.optString("videoId", "")
             if (id.isNotEmpty() && ID_REGEX.matches(id) && seen.add(id)) {
-                val title = extractText(vr.opt("title")).trim()
+                val title = extractText(vr.opt("title") ?: vr.opt("headline")).trim()
                 val channel = extractText(
                     vr.opt("ownerText") ?: vr.opt("longBylineText") ?: vr.opt("shortBylineText")
                 ).trim().ifEmpty { "YouTube" }
@@ -315,28 +397,37 @@ object YouTubeClient {
     }
 
     fun fetchPlaylistVideos(playlistId: String, limit: Int): Pair<String, List<VideoItem>> {
+        val safeLimit = limit.coerceIn(1, 30)
         val url = "https://www.youtube.com/playlist?list=${URLEncoder.encode(playlistId, "UTF-8")}"
-        val html = httpGet(
-            url,
-            headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 11; POCO M2 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Mobile Safari/537.36",
-                "Accept-Language" to "en-US,en;q=0.9",
-                "Cookie" to "CONSENT=YES+1"
-            )
-        )
-        val initialJson = extractInitialDataJson(html)
-            ?: throw IllegalStateException("Could not parse YouTube playlist.")
-        val root = JSONObject(initialJson)
-        val title = root.optJSONObject("metadata")
-            ?.optJSONObject("playlistMetadataRenderer")
-            ?.optString("title", "")
-            ?.trim()
-            .orEmpty()
-            .ifEmpty { "Imported Playlist" }
-        val out = ArrayList<VideoItem>(limit)
-        val seen = HashSet<String>()
-        collectPlaylistRenderers(root, out, seen, limit.coerceIn(1, 30))
-        return title to out
+        var lastError: Exception? = null
+        for (ua in listOf(MOBILE_UA, DESKTOP_UA)) {
+            try {
+                val html = httpGet(
+                    url,
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Accept-Language" to "en-US,en;q=0.9",
+                        "Cookie" to "CONSENT=YES+1"
+                    )
+                )
+                val initialJson = extractInitialDataJson(html)
+                    ?: throw IllegalStateException("Could not parse YouTube playlist.")
+                val root = JSONObject(initialJson)
+                val title = root.optJSONObject("metadata")
+                    ?.optJSONObject("playlistMetadataRenderer")
+                    ?.optString("title", "")
+                    ?.trim()
+                    .orEmpty()
+                    .ifEmpty { "Imported Playlist" }
+                val out = ArrayList<VideoItem>(safeLimit)
+                val seen = HashSet<String>()
+                collectPlaylistRenderers(root, out, seen, safeLimit)
+                if (out.isNotEmpty()) return title to out
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Playlist appears empty or private.")
     }
 
     private fun collectPlaylistRenderers(
@@ -356,11 +447,15 @@ object YouTubeClient {
         if (node !is JSONObject) return
 
         val pvr = node.optJSONObject("playlistVideoRenderer")
+            ?: node.optJSONObject("playlistPanelVideoRenderer")
+            ?: node.optJSONObject("videoWithContextRenderer")
         if (pvr != null) {
             val id = pvr.optString("videoId", "")
             if (id.isNotEmpty() && ID_REGEX.matches(id) && seen.add(id)) {
-                val title = extractText(pvr.opt("title")).trim()
-                val channel = extractText(pvr.opt("shortBylineText")).trim().ifEmpty { "YouTube" }
+                val title = extractText(pvr.opt("title") ?: pvr.opt("headline")).trim()
+                val channel = extractText(
+                    pvr.opt("shortBylineText") ?: pvr.opt("longBylineText") ?: pvr.opt("ownerText")
+                ).trim().ifEmpty { "YouTube" }
                 val duration = extractText(pvr.opt("lengthText")).trim()
                 if (title.isNotEmpty()) {
                     out.add(

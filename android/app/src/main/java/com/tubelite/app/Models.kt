@@ -32,12 +32,31 @@ data class CollectionFolder(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+enum class VideoQuality(val key: String, val label: String) {
+    AUTO("auto", "Auto"),
+    HD1080("hd1080", "1080p"),
+    HD720("hd720", "720p"),
+    LARGE("large", "480p"),
+    SMALL("small", "240p");
+
+    companion object {
+        fun fromKey(key: String?): VideoQuality = when (key) {
+            "hd1080" -> HD1080
+            "hd720" -> HD720
+            "large" -> LARGE
+            "small" -> SMALL
+            else -> AUTO
+        }
+    }
+}
+
 data class EfficiencySettings(
     val thumbnailMode: ThumbnailMode = ThumbnailMode.LOW,
     val resultCap: Int = 10,
     val autoUnloadOnHide: Boolean = true,
     val dataSaverPreset: Boolean = true,
-    val useStandardEmbed: Boolean = false
+    val useStandardEmbed: Boolean = false,
+    val preferredQuality: VideoQuality = VideoQuality.AUTO
 )
 
 data class StoredLibrary(

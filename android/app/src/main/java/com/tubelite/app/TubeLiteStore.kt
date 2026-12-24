@@ -59,6 +59,7 @@ class TubeLiteStore(context: Context) {
             put("autoUnloadOnHide", lib.settings.autoUnloadOnHide)
             put("dataSaverPreset", lib.settings.dataSaverPreset)
             put("useStandardEmbed", lib.settings.useStandardEmbed)
+            put("preferredQuality", lib.settings.preferredQuality.key)
         })
         root.put("recentQueries", JSONArray(lib.recentQueries.take(MAX_QUERIES)))
         return root.toString()
@@ -102,7 +103,8 @@ class TubeLiteStore(context: Context) {
                 resultCap = if (capRaw == 10 || capRaw == 20 || capRaw == 30) capRaw else 10,
                 autoUnloadOnHide = sObj?.optBoolean("autoUnloadOnHide", true) ?: true,
                 dataSaverPreset = sObj?.optBoolean("dataSaverPreset", true) ?: true,
-                useStandardEmbed = sObj?.optBoolean("useStandardEmbed", false) ?: false
+                useStandardEmbed = sObj?.optBoolean("useStandardEmbed", false) ?: false,
+                preferredQuality = VideoQuality.fromKey(sObj?.optString("preferredQuality"))
             )
             val queries = ArrayList<String>()
             val qArr = root.optJSONArray("recentQueries")

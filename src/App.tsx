@@ -474,6 +474,7 @@ export default function App() {
             }}
             onAddToCollection={handleAddToCollection}
             onCreateCollectionWithVideo={(name, v) => handleCreateCollection(name, v)}
+            onUpdateSettings={handleUpdateSettings}
             onNotify={notify}
           />
         )}

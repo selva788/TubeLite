@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private var isManualFullscreen = false
     private var isAudioMiniActive = false
     private var isPlayerPaused = false
+    private var isLoopEnabled = false
     private var currentPlaybackSeconds = 0
     private var lastSavedSeconds = 0
 
@@ -874,11 +875,20 @@ class MainActivity : AppCompatActivity() {
                     store.save(library)
                     if (currentTab == AppTab.HOME) renderCurrentView()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 mainHandler.post {
                     isSearching = false
                     searchResults = emptyList()
-                    searchError = "Search is temporarily unavailable. You can still paste any YouTube link directly."
+                    val reason = when (e) {
+                        is java.net.UnknownHostException -> "No internet connection or DNS error."
+                        is java.net.SocketTimeoutException -> "Search timed out. Check your connection."
+                        else -> e.message?.take(70)?.let { " ($it)" }.orEmpty()
+                    }
+                    searchError = if (reason.startsWith(" (")) {
+                        "Search is temporarily unavailable$reason. You can still paste any YouTube link directly."
+                    } else {
+                        "$reason You can still paste any YouTube link directly."
+                    }
                     if (currentTab == AppTab.HOME) renderCurrentView()
                 }
             }
@@ -1132,13 +1142,26 @@ class MainActivity : AppCompatActivity() {
             contentContainer.addView(ctrlRow)
 
             val subCtrlRow = horizontalRow(topMarginDp = 8)
-            subCtrlRow.addView(secondaryButton("Sleep: ${formatSleepTimerLabel()}") {
-                showSleepTimerDialog()
+            subCtrlRow.addView(toggleChipButton(
+                if (isLoopEnabled) "Loop: On" else "Loop: Off",
+                isLoopEnabled
+            ) {
+                isLoopEnabled = !isLoopEnabled
+                activeWebView?.evaluateJavascript("window.tlSetLoop && window.tlSetLoop($isLoopEnabled);", null)
+                toast(if (isLoopEnabled) "Loop enabled — video will repeat." else "Loop turned off.")
+                renderCurrentView()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
             })
+            subCtrlRow.addView(secondaryButton("Sleep: ${formatSleepTimerLabel()}") {
+                showSleepTimerDialog()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                    if (queue.isNotEmpty()) marginEnd = dp(6)
+                }
+            })
             if (queue.isNotEmpty()) {
-                subCtrlRow.addView(primaryButton("Next Video ▶") {
+                subCtrlRow.addView(primaryButton("Next ▶") {
                     playNextInQueue()
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
@@ -1182,10 +1205,33 @@ class MainActivity : AppCompatActivity() {
         })
         contentContainer.addView(actRow)
 
+        // Resolution selector (unrestricted: Auto / 1080p / 720p / 480p / 240p)
+        contentContainer.addView(buildQualitySelectorRow(
+            topMarginDp = 12,
+            onSelected = { quality ->
+                val changed = library.settings.preferredQuality != quality
+                library = library.copy(settings = library.settings.copy(preferredQuality = quality))
+                store.save(library)
+                if (activeWebView != null) {
+                    val safeQ = quality.key
+                    activeWebView?.evaluateJavascript("window.tlSetQuality && window.tlSetQuality('$safeQ');", null)
+                    if (changed) {
+                        saveCurrentResumePosition(force = true)
+                        mountPlayerWebView(video.id, currentPlaybackSeconds)
+                    }
+                }
+                toast(
+                    if (quality == VideoQuality.AUTO) "Resolution set to Auto (full range up to 1080p)."
+                    else "Requested ${quality.label} (also selectable in player gear icon)."
+                )
+                renderCurrentView()
+            }
+        ))
+
         contentContainer.addView(
             mutedBody(
-                "Tip: Pick 480p or 360p in the player gear icon to cut data use. Tap Audio Bar to listen while browsing inside TubeLite (turn Auto-Unload off in Efficiency to keep audio running with the screen locked).",
-                topSpaceDp = 12,
+                "Tip: Resolution supports Auto, 1080p, 720p, 480p, and 240p (you can also switch inside the player gear icon). Tap Audio Bar to listen while browsing inside TubeLite.",
+                topSpaceDp = 8,
                 bottomSpaceDp = 8
             )
         )
@@ -1275,7 +1321,6 @@ class MainActivity : AppCompatActivity() {
                         saveCurrentResumePosition(force = true)
                     }
                     0 -> {
-                        isPlayerPaused = true
                         val vid = activeVideo?.id
                         if (vid != null) {
                             currentPlaybackSeconds = 0
@@ -1283,12 +1328,23 @@ class MainActivity : AppCompatActivity() {
                             persistResumeForVideo(vid, 0)
                         }
                         if (sleepEndOfVideo) {
+                            isPlayerPaused = true
                             cancelSleepTimer()
                             destroyPlayerWebView()
                             toast("Sleep timer finished — player unloaded.")
                             renderCurrentView()
                             return@post
                         }
+                        if (isLoopEnabled) {
+                            isPlayerPaused = false
+                            activeWebView?.evaluateJavascript(
+                                "window.tlSend && (window.tlSend('seekTo',[0,true]),window.tlSend('playVideo',[]));",
+                                null
+                            )
+                            updateMiniBar()
+                            return@post
+                        }
+                        isPlayerPaused = true
                         if (queue.isNotEmpty()) {
                             playNextInQueue()
                             return@post
@@ -1368,6 +1424,9 @@ class MainActivity : AppCompatActivity() {
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.setSupportZoom(false)
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            // Desktop UA prevents YouTube's embed player from hiding 1080p on narrow portrait screens.
+            settings.userAgentString =
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             addJavascriptInterface(PlayerJsBridge(), "TubeLiteBridge")
 
             val cm = CookieManager.getInstance()
@@ -1422,6 +1481,8 @@ class MainActivity : AppCompatActivity() {
         }
         val embedHost = if (library.settings.useStandardEmbed) "www.youtube.com" else "www.youtube-nocookie.com"
         val startParam = if (startSeconds >= 10) "&start=$startSeconds" else ""
+        val selectedQuality = library.settings.preferredQuality
+        val vqParam = if (selectedQuality != VideoQuality.AUTO) "&vq=${selectedQuality.key}" else ""
         val embedHtml = """
             <!doctype html>
             <html>
@@ -1435,16 +1496,32 @@ class MainActivity : AppCompatActivity() {
               <body>
                 <iframe
                   id="tl-yt"
-                  src="https://$embedHost/embed/$videoId?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1$startParam"
+                  src="https://$embedHost/embed/$videoId?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1$startParam$vqParam"
                   allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
                   allowfullscreen
                 ></iframe>
                 <script>
                   (function(){
                     var f = document.getElementById('tl-yt');
-                    window.tlSend = function(cmd){
+                    var preferredQ = '${selectedQuality.key}';
+                    var loopOn = $isLoopEnabled;
+                    var appliedOnce = false;
+                    window.tlSend = function(cmd, args){
                       if(!f || !f.contentWindow) return;
-                      f.contentWindow.postMessage(JSON.stringify({event:'command',func:cmd,args:[]}),'*');
+                      f.contentWindow.postMessage(JSON.stringify({event:'command',func:cmd,args:args || []}),'*');
+                    };
+                    window.tlSetLoop = function(enabled){
+                      loopOn = !!enabled;
+                    };
+                    window.tlSetQuality = function(q){
+                      preferredQ = q || 'auto';
+                      if(!f || !f.contentWindow) return;
+                      if(preferredQ === 'auto'){
+                        window.tlSend('setPlaybackQualityRange', ['small', 'highres']);
+                      } else {
+                        window.tlSend('setPlaybackQualityRange', [preferredQ, preferredQ]);
+                        window.tlSend('setPlaybackQuality', [preferredQ]);
+                      }
                     };
                     setInterval(function(){
                       if(!f || !f.contentWindow) return;
@@ -1453,12 +1530,26 @@ class MainActivity : AppCompatActivity() {
                     window.addEventListener('message', function(e){
                       try {
                         var data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-                        if(!data || !data.info) return;
+                        if(!data) return;
+                        if(data.event === 'onReady' && preferredQ !== 'auto'){
+                          window.tlSetQuality(preferredQ);
+                        }
+                        if(!data.info) return;
                         if(typeof data.info.currentTime === 'number' && window.TubeLiteBridge){
                           window.TubeLiteBridge.onTimeUpdate(Math.floor(data.info.currentTime));
                         }
-                        if(typeof data.info.playerState === 'number' && window.TubeLiteBridge){
-                          window.TubeLiteBridge.onPlayState(data.info.playerState);
+                        if(typeof data.info.playerState === 'number'){
+                          if(data.info.playerState === 1 && !appliedOnce && preferredQ !== 'auto'){
+                            appliedOnce = true;
+                            setTimeout(function(){ window.tlSetQuality(preferredQ); }, 400);
+                          }
+                          if(data.info.playerState === 0 && loopOn){
+                            window.tlSend('seekTo', [0, true]);
+                            window.tlSend('playVideo', []);
+                          }
+                          if(window.TubeLiteBridge){
+                            window.TubeLiteBridge.onPlayState(data.info.playerState);
+                          }
                         }
                       } catch(_){}
                     });
@@ -1470,6 +1561,38 @@ class MainActivity : AppCompatActivity() {
         wv.loadDataWithBaseURL("https://$embedHost", embedHtml, "text/html", "UTF-8", null)
         activeWebView = wv
         updateMiniBar()
+    }
+
+    private fun buildQualitySelectorRow(
+        topMarginDp: Int = 0,
+        bottomMarginDp: Int = 0,
+        onSelected: (VideoQuality) -> Unit
+    ): LinearLayout {
+        val current = library.settings.preferredQuality
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(topMarginDp)
+                bottomMargin = dp(bottomMarginDp)
+            }
+            addView(mutedBody("Video resolution:", bottomSpaceDp = 6))
+            val row = horizontalRow()
+            VideoQuality.entries.forEachIndexed { idx, q ->
+                row.addView(toggleChipButton(q.label, current == q) {
+                    onSelected(q)
+                }.apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(4), 0, dp(4), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                        if (idx < VideoQuality.entries.lastIndex) marginEnd = dp(5)
+                    }
+                })
+            }
+            addView(row)
+        }
     }
 
     private fun applyRequestedOrientation(mode: Int) {
@@ -1491,7 +1614,7 @@ class MainActivity : AppCompatActivity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(12), dp(64), dp(12), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2062,6 +2185,19 @@ class MainActivity : AppCompatActivity() {
                 })
             }
             addView(capRow)
+
+            addView(buildQualitySelectorRow(
+                bottomMarginDp = 10,
+                onSelected = { quality ->
+                    library = library.copy(settings = library.settings.copy(preferredQuality = quality))
+                    store.save(library)
+                    toast(
+                        if (quality == VideoQuality.AUTO) "Default resolution: Auto (up to 1080p)."
+                        else "Default resolution: ${quality.label}."
+                    )
+                    renderCurrentView()
+                }
+            ))
 
             addView(toggleChipButton("Auto-Unload on Background: ${if (s.autoUnloadOnHide) "ON" else "OFF"}", s.autoUnloadOnHide) {
                 val nextVal = !s.autoUnloadOnHide

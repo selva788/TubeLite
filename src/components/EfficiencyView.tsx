@@ -1,6 +1,6 @@
 import {RefreshCw, Trash2} from 'lucide-react';
 import {useCallback, useEffect, useState} from 'react';
-import type {EfficiencySettings, ResultCap, ThumbnailMode} from '../types';
+import type {EfficiencySettings, ResultCap, ThumbnailMode, VideoQuality} from '../types';
 import {formatBytes, getLocalStorageBytes} from '../utils/youtube';
 import {PWAInstallButton} from './PWAInstallButton';
 import {StandaloneApkPanel} from './StandaloneApkPanel';
@@ -218,6 +218,34 @@ export function EfficiencyView({
             >
               {settings.autoUnloadOnHide ? 'On' : 'Off'}
             </button>
+          </div>
+
+          <div className="space-y-2 border-t border-[#27272a] pt-4">
+            <p className="text-xs font-semibold text-[#fafafa]">Default Video Resolution</p>
+            <div className="grid grid-cols-5 gap-1.5 rounded-xl border border-[#27272a] bg-[#09090b] p-1">
+              {(
+                [
+                  {id: 'auto', label: 'Auto'},
+                  {id: 'hd1080', label: '1080p'},
+                  {id: 'hd720', label: '720p'},
+                  {id: 'large', label: '480p'},
+                  {id: 'small', label: '240p'},
+                ] as Array<{id: VideoQuality; label: string}>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateSettings({preferredQuality: opt.id})}
+                  className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                    settings.preferredQuality === opt.id
+                      ? 'bg-[#27272a] text-[#fafafa]'
+                      : 'text-[#a1a1aa] hover:text-[#fafafa]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="space-y-2.5 border-t border-[#27272a] pt-4">

@@ -17,6 +17,7 @@ export interface Collection {
 
 export type ThumbnailMode = 'standard' | 'low' | 'off';
 export type ResultCap = 10 | 20 | 30;
+export type VideoQuality = 'auto' | 'hd1080' | 'hd720' | 'large' | 'small';
 export type AppView = 'home' | 'watch' | 'library' | 'efficiency';
 
 export interface EfficiencySettings {
@@ -25,6 +26,7 @@ export interface EfficiencySettings {
   autoUnloadOnHide: boolean;
   dataSaverPreset: boolean;
   useStandardEmbed: boolean;
+  preferredQuality: VideoQuality;
 }
 
 export interface StoredLibrary {
@@ -41,4 +43,5 @@ export const DEFAULT_SETTINGS: EfficiencySettings = {
   autoUnloadOnHide: true,
   dataSaverPreset: true,
   useStandardEmbed: false,
+  preferredQuality: 'auto',
 };

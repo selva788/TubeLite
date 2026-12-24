@@ -88,6 +88,14 @@ export function sanitizeImportedLibrary(raw: unknown): Partial<StoredLibrary> | 
       autoUnloadOnHide: typeof s.autoUnloadOnHide === 'boolean' ? s.autoUnloadOnHide : DEFAULT_SETTINGS.autoUnloadOnHide,
       dataSaverPreset: typeof s.dataSaverPreset === 'boolean' ? s.dataSaverPreset : DEFAULT_SETTINGS.dataSaverPreset,
       useStandardEmbed: typeof s.useStandardEmbed === 'boolean' ? s.useStandardEmbed : DEFAULT_SETTINGS.useStandardEmbed,
+      preferredQuality:
+        s.preferredQuality === 'auto' ||
+        s.preferredQuality === 'hd1080' ||
+        s.preferredQuality === 'hd720' ||
+        s.preferredQuality === 'large' ||
+        s.preferredQuality === 'small'
+          ? s.preferredQuality
+          : DEFAULT_SETTINGS.preferredQuality,
     };
   }
   return out;
