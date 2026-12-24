@@ -1,0 +1,8 @@
+{
+  "name": "Remix TubeLite",
+  "description": "Ultra-lightweight, true-dark YouTube PWA player built for minimum RAM, data, and battery usage on low-RAM Android devices like the Poco M2 Pro.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

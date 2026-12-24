@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tl_canvas">#09090b</color>
+    <color name="tl_surface">#121215</color>
+    <color name="tl_surface_elevated">#18181b</color>
+    <color name="tl_hairline">#27272a</color>
+    <color name="tl_accent">#ef4444</color>
+    <color name="tl_text_primary">#fafafa</color>
+    <color name="tl_text_muted">#a1a1aa</color>
+    <color name="tl_danger_bg">#181012</color>
+    <color name="tl_danger_border">#7f1d1d</color>
+    <color name="tl_danger_text">#fecaca</color>
+</resources>

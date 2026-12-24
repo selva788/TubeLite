@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TubeLite" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/tl_canvas</item>
+        <item name="android:colorBackground">@color/tl_canvas</item>
+        <item name="android:statusBarColor">@color/tl_canvas</item>
+        <item name="android:navigationBarColor">@color/tl_canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="colorPrimary">@color/tl_accent</item>
+        <item name="colorPrimaryDark">@color/tl_canvas</item>
+        <item name="colorAccent">@color/tl_accent</item>
+    </style>
+</resources>

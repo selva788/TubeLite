@@ -1,0 +1,1973 @@
+package com.tubelite.app
+
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Debug
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.util.concurrent.Executors
+
+/**
+ * TubeLite standalone native Android app.
+ * - Zero Google Chrome app dependency (no TWA / Custom Tabs).
+ * - Zero WebView allocated until the user explicitly taps Play on a video.
+ * - Single ephemeral OS WebView destroyed immediately on Unload, Back, or onStop.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private enum class AppTab { HOME, WATCH, LIBRARY, EFFICIENCY }
+    private enum class LibraryTab { SAVED, HISTORY, FOLDERS }
+
+    private val cCanvas = Color.parseColor("#09090b")
+    private val cSurface = Color.parseColor("#121215")
+    private val cElevated = Color.parseColor("#18181b")
+    private val cHairline = Color.parseColor("#27272a")
+    private val cAccent = Color.parseColor("#ef4444")
+    private val cTextPrimary = Color.parseColor("#fafafa")
+    private val cTextMuted = Color.parseColor("#a1a1aa")
+    private val cTextDim = Color.parseColor("#71717a")
+    private val cDangerBg = Color.parseColor("#181012")
+    private val cDangerBorder = Color.parseColor("#7f1d1d")
+    private val cDangerText = Color.parseColor("#fecaca")
+
+    private lateinit var store: TubeLiteStore
+    private lateinit var library: StoredLibrary
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var currentTab = AppTab.HOME
+    private var previousTab = AppTab.HOME
+    private var currentLibraryTab = LibraryTab.SAVED
+
+    private var searchResults: List<VideoItem> = emptyList()
+    private var lastQuery = ""
+    private var isSearching = false
+    private var searchError: String? = null
+    private var libraryFilter = ""
+    private var selectedCollectionId: String? = null
+
+    private var activeVideo: VideoItem? = null
+    private val queue = ArrayList<VideoItem>()
+
+    // Ephemeral playback state: strictly null unless actively watching.
+    private var activeWebView: WebView? = null
+    private var signInWebView: WebView? = null
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    // In-app rotation independent of phone auto-rotate: 0 = portrait, 1 = landscape, 2 = reverse landscape.
+    private var manualRotationMode = 0
+    private var isManualFullscreen = false
+
+    // Root views
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var contentScroll: ScrollView
+    private lateinit var contentContainer: LinearLayout
+    private lateinit var bottomNav: LinearLayout
+    private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var signInContainer: FrameLayout
+    private lateinit var dimOverlay: FrameLayout
+
+    private lateinit var navHomeText: TextView
+    private lateinit var navLibraryText: TextView
+    private lateinit var navEfficiencyText: TextView
+
+    private val exportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val json = store.exportJson(library)
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+            }
+            toast("Library exported as JSON.")
+        } catch (_: Exception) {
+            toast("Could not save backup file.")
+        }
+    }
+
+    private val importLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                it.readText()
+            } ?: return@registerForActivityResult
+            val parsed = store.importJson(raw)
+            if (parsed == null) {
+                toast("Invalid TubeLite backup file.")
+                return@registerForActivityResult
+            }
+            library = parsed
+            store.save(library)
+            toast("Library imported.")
+            renderCurrentView()
+        } catch (_: Exception) {
+            toast("Could not read JSON file.")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = TubeLiteStore(applicationContext)
+        library = store.load()
+
+        buildShell()
+        setupBackNavigation()
+        handleIncomingIntent(intent)
+        if (currentTab != AppTab.WATCH) {
+            renderCurrentView()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (library.settings.autoUnloadOnHide && activeWebView != null) {
+            destroyPlayerWebView()
+            if (currentTab == AppTab.WATCH) {
+                renderCurrentView()
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            ThumbnailLoader.clear()
+        }
+    }
+
+    override fun onDestroy() {
+        closeSignInSheet()
+        destroyPlayerWebView()
+        ThumbnailLoader.clear()
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    signInContainer.visibility == View.VISIBLE -> closeSignInSheet()
+                    dimOverlay.visibility == View.VISIBLE -> hideDimScreen()
+                    isManualFullscreen -> exitManualRotation()
+                    fullscreenView != null -> exitFullscreen()
+                    currentTab == AppTab.WATCH -> navigateTo(previousTab)
+                    currentTab != AppTab.HOME -> navigateTo(AppTab.HOME)
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val raw = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> null
+        } ?: return
+        val videoId = YouTubeClient.parseVideoId(raw) ?: return
+        openVideoById(videoId)
+    }
+
+    private fun buildShell() {
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(cCanvas)
+        }
+
+        mainColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Top compact 48dp bar
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cCanvas)
+            setPadding(dp(16), 0, dp(16), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+        }
+        val brand = TextView(this).apply {
+            text = "TubeLite"
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setOnClickListener { navigateTo(AppTab.HOME) }
+        }
+        val badge = TextView(this).apply {
+            text = "Standalone APK"
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBar.addView(brand)
+        topBar.addView(badge)
+
+        mainColumn.addView(topBar)
+        mainColumn.addView(hairline())
+
+        // Scrollable body
+        contentScroll = ScrollView(this).apply {
+            setBackgroundColor(cCanvas)
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        contentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(28))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        contentScroll.addView(contentContainer)
+        mainColumn.addView(contentScroll)
+
+        // Bottom 56dp navigation bar
+        mainColumn.addView(hairline())
+        bottomNav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(cCanvas)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(56)
+            )
+        }
+        navHomeText = createNavTab("Home") { navigateTo(AppTab.HOME) }
+        navLibraryText = createNavTab("Library") { navigateTo(AppTab.LIBRARY) }
+        navEfficiencyText = createNavTab("Efficiency") { navigateTo(AppTab.EFFICIENCY) }
+        val navPaste = createNavTab("Paste") { handleQuickPaste() }
+
+        bottomNav.addView(navHomeText)
+        bottomNav.addView(navLibraryText)
+        bottomNav.addView(navEfficiencyText)
+        bottomNav.addView(navPaste)
+        mainColumn.addView(bottomNav)
+
+        rootFrame.addView(mainColumn)
+
+        // Fullscreen container for video rotation
+        fullscreenContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(fullscreenContainer)
+
+        // Optional transient YouTube Sign-In container (only populated when user taps Sign In)
+        signInContainer = FrameLayout(this).apply {
+            setBackgroundColor(cCanvas)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(signInContainer)
+
+        // Black screen-dimmer overlay
+        dimOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { hideDimScreen() }
+        }
+        val dimText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        dimText.addView(TextView(this).apply {
+            text = "Screen dimmed · Tap anywhere to return"
+            setTextColor(Color.parseColor("#52525b"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+        })
+        dimText.addView(TextView(this).apply {
+            text = "Lower Poco M2 Pro brightness too for maximum battery savings."
+            setTextColor(Color.parseColor("#3f3f46"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        })
+        dimOverlay.addView(dimText)
+        rootFrame.addView(dimOverlay)
+
+        setContentView(rootFrame)
+
+        ViewCompat.setOnApplyWindowInsetsListener(mainColumn) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+    }
+
+    private fun createNavTab(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(cTextMuted)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            minHeight = dp(44)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun updateNavHighlight() {
+        navHomeText.setTextColor(
+            if (currentTab == AppTab.HOME || currentTab == AppTab.WATCH) cAccent else cTextMuted
+        )
+        navLibraryText.setTextColor(if (currentTab == AppTab.LIBRARY) cAccent else cTextMuted)
+        navEfficiencyText.setTextColor(if (currentTab == AppTab.EFFICIENCY) cAccent else cTextMuted)
+    }
+
+    private fun navigateTo(next: AppTab) {
+        if (next != AppTab.WATCH) {
+            destroyPlayerWebView()
+            hideDimScreen()
+        }
+        if (next != currentTab) {
+            previousTab = if (currentTab == AppTab.WATCH) previousTab else currentTab
+            currentTab = next
+        }
+        renderCurrentView()
+        contentScroll.scrollTo(0, 0)
+    }
+
+    private fun renderCurrentView() {
+        updateNavHighlight()
+        contentContainer.removeAllViews()
+        when (currentTab) {
+            AppTab.HOME -> renderHomeView()
+            AppTab.WATCH -> renderWatchView()
+            AppTab.LIBRARY -> renderLibraryView()
+            AppTab.EFFICIENCY -> renderEfficiencyView()
+        }
+    }
+
+    // ----------------------------- HOME -----------------------------
+
+    private fun renderHomeView() {
+        contentContainer.addView(heading("Watch light. Zero Chrome needed."))
+        contentContainer.addView(
+            mutedBody(
+                "Standalone native app shell. Search YouTube without Shorts or autoplay, or paste any link.",
+                bottomSpaceDp = 14
+            )
+        )
+
+        val input = EditText(this).apply {
+            hint = "Search videos or paste YouTube URL / ID…"
+            setHintTextColor(cTextDim)
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setText(lastQuery)
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            singleLine = true
+            background = roundedBox(cSurface, cHairline, 10)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+        }
+        contentContainer.addView(input)
+
+        val btnRow = horizontalRow(topMarginDp = 10)
+        val searchBtn = primaryButton("Search / Open") {
+            hideKeyboard(input)
+            submitInput(input.text.toString())
+        }
+        searchBtn.layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+            marginEnd = dp(8)
+        }
+        val pasteBtn = secondaryButton("Paste") {
+            val text = readClipboardText()
+            if (text.isNullOrBlank()) {
+                toast("Clipboard is empty.")
+            } else {
+                input.setText(text)
+                submitInput(text)
+            }
+        }
+        btnRow.addView(searchBtn)
+        btnRow.addView(pasteBtn)
+        contentContainer.addView(btnRow)
+
+        input.setOnEditorActionListener { _, actionId, event ->
+            val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || enter) {
+                hideKeyboard(input)
+                submitInput(input.text.toString())
+                true
+            } else {
+                false
+            }
+        }
+
+        // Compact status line
+        val infoLine = TextView(this).apply {
+            val modeLabel = when (library.settings.thumbnailMode) {
+                ThumbnailMode.OFF -> "Off (Text)"
+                ThumbnailMode.LOW -> "Low 120p"
+                ThumbnailMode.STANDARD -> "Std 360p"
+            }
+            text = "Thumbnails: $modeLabel · Cap: ${library.settings.resultCap} · WebViews: ${if (activeWebView != null) 1 else 0}"
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        contentContainer.addView(infoLine)
+
+        // Recent queries
+        if (library.recentQueries.isNotEmpty()) {
+            val recentWrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            recentWrap.addView(sectionLabel("Recent searches"))
+            val scrollRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val hScroll = android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(scrollRow)
+            }
+            library.recentQueries.forEach { q ->
+                val chip = secondaryButton(q) {
+                    input.setText(q)
+                    submitInput(q)
+                }
+                chip.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(36)
+                ).apply { marginEnd = dp(8) }
+                scrollRow.addView(chip)
+            }
+            recentWrap.addView(hScroll)
+            contentContainer.addView(recentWrap)
+        }
+
+        if (isSearching) {
+            contentContainer.addView(infoCard("Searching YouTube directly on-device…", "Zero player or browser scripts loaded."))
+            return
+        }
+
+        if (searchError != null) {
+            val errCard = cardContainer(cDangerBg, cDangerBorder).apply {
+                addView(TextView(this@MainActivity).apply {
+                    text = searchError
+                    setTextColor(cDangerText)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                })
+                if (lastQuery.isNotEmpty()) {
+                    addView(secondaryButton("Retry search") { runSearch(lastQuery) }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            dp(40)
+                        ).apply { topMargin = dp(10) }
+                    })
+                }
+            }
+            contentContainer.addView(errCard)
+            return
+        }
+
+        val capped = searchResults.take(library.settings.resultCap)
+        if (capped.isNotEmpty()) {
+            contentContainer.addView(sectionLabel("Results for \"$lastQuery\" (${capped.size})"))
+            capped.forEach { video ->
+                contentContainer.addView(createVideoCard(video))
+            }
+            return
+        }
+
+        if (lastQuery.isNotEmpty()) {
+            contentContainer.addView(infoCard("No videos matched \"$lastQuery\"", "Try simpler keywords or paste a YouTube URL directly."))
+            return
+        }
+
+        if (library.history.isNotEmpty()) {
+            contentContainer.addView(sectionLabel("Jump back in"))
+            library.history.take(6).forEach { video ->
+                contentContainer.addView(createVideoCard(video))
+            }
+        } else {
+            contentContainer.addView(
+                infoCard(
+                    "Zero idle WebViews",
+                    "TubeLite uses pure native Android views until you press Play. YouTube links shared from any app open straight here."
+                )
+            )
+        }
+    }
+
+    private fun submitInput(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val id = YouTubeClient.parseVideoId(trimmed)
+        if (id != null) {
+            openVideoById(id)
+        } else {
+            runSearch(trimmed)
+        }
+    }
+
+    private fun handleQuickPaste() {
+        val text = readClipboardText()
+        val id = text?.let { YouTubeClient.parseVideoId(it) }
+        if (id != null) {
+            openVideoById(id)
+        } else {
+            navigateTo(AppTab.HOME)
+            toast("Paste a YouTube link into the search box.")
+        }
+    }
+
+    private fun runSearch(query: String) {
+        isSearching = true
+        searchError = null
+        lastQuery = query
+        currentTab = AppTab.HOME
+        destroyPlayerWebView()
+        renderCurrentView()
+
+        executor.execute {
+            try {
+                val results = YouTubeClient.searchVideos(query, library.settings.resultCap)
+                mainHandler.post {
+                    isSearching = false
+                    searchResults = results
+                    val updatedQueries = (listOf(query) + library.recentQueries.filterNot {
+                        it.equals(query, ignoreCase = true)
+                    }).take(TubeLiteStore.MAX_QUERIES)
+                    library = library.copy(recentQueries = updatedQueries)
+                    store.save(library)
+                    if (currentTab == AppTab.HOME) renderCurrentView()
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    isSearching = false
+                    searchResults = emptyList()
+                    searchError = "Search is temporarily unavailable. You can still paste any YouTube link directly."
+                    if (currentTab == AppTab.HOME) renderCurrentView()
+                }
+            }
+        }
+    }
+
+    private fun openVideoById(videoId: String) {
+        isSearching = true
+        searchError = null
+        renderCurrentView()
+        executor.execute {
+            val item = YouTubeClient.fetchVideoMetadata(videoId)
+            mainHandler.post {
+                isSearching = false
+                openVideo(item)
+            }
+        }
+    }
+
+    private fun openVideo(video: VideoItem) {
+        if (currentTab != AppTab.WATCH) {
+            previousTab = currentTab
+        }
+        destroyPlayerWebView()
+        activeVideo = video
+        val entry = video.copy(addedAt = System.currentTimeMillis())
+        val updatedHistory = (listOf(entry) + library.history.filterNot { it.id == video.id })
+            .take(TubeLiteStore.MAX_HISTORY)
+        library = library.copy(history = updatedHistory)
+        store.save(library)
+        currentTab = AppTab.WATCH
+        renderCurrentView()
+        contentScroll.scrollTo(0, 0)
+    }
+
+    // ----------------------------- WATCH -----------------------------
+
+    private fun renderWatchView() {
+        val video = activeVideo ?: run {
+            navigateTo(AppTab.HOME)
+            return
+        }
+
+        val headerRow = horizontalRow(bottomMarginDp = 12)
+        headerRow.addView(secondaryButton("← Back") { navigateTo(previousTab) })
+        val status = TextView(this).apply {
+            text = if (activeWebView != null) "Player mounted · 1 WebView" else "Facade active · 0 WebViews"
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        headerRow.addView(status)
+        contentContainer.addView(headerRow)
+
+        // 16:9 Player Frame
+        val widthPx = (resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(280))
+        val heightPx = (widthPx * 9) / 16
+        val playerFrame = FrameLayout(this).apply {
+            background = roundedBox(Color.BLACK, cHairline, 10)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                heightPx
+            )
+        }
+
+        val currentWv = activeWebView
+        if (currentWv != null) {
+            (currentWv.parent as? ViewGroup)?.removeView(currentWv)
+            playerFrame.addView(
+                currentWv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        } else {
+            val posterUrl = YouTubeClient.getFacadePosterUrl(video.id, library.settings.thumbnailMode)
+            if (posterUrl != null) {
+                val img = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    alpha = 0.72f
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                ThumbnailLoader.loadInto(img, posterUrl)
+                playerFrame.addView(img)
+            }
+            val overlay = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.parseColor("#66000000"))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setOnClickListener {
+                    mountPlayerWebView(video.id)
+                    renderCurrentView()
+                }
+            }
+            val playCircle = TextView(this).apply {
+                text = "▶"
+                setTextColor(cTextPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(cAccent)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+            }
+            overlay.addView(playCircle)
+            overlay.addView(TextView(this).apply {
+                text = "Tap to load player"
+                setTextColor(cTextPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setPadding(0, dp(10), 0, 0)
+            })
+            overlay.addView(TextView(this).apply {
+                text = "Zero WebView RAM used until playback starts"
+                setTextColor(cTextMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(2), 0, 0)
+            })
+            playerFrame.addView(overlay)
+        }
+        contentContainer.addView(playerFrame)
+
+        // Metadata
+        contentContainer.addView(TextView(this).apply {
+            text = video.title
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        val metaParts = listOfNotNull(
+            video.channel.ifEmpty { null },
+            video.duration.ifEmpty { null },
+            video.views.ifEmpty { null }
+        )
+        contentContainer.addView(TextView(this).apply {
+            text = metaParts.joinToString(" · ")
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, 0, 0, dp(12))
+        })
+        contentContainer.addView(hairline())
+
+        // Action Buttons Row 1 (Player controls)
+        if (activeWebView != null) {
+            val ctrlRow = horizontalRow(topMarginDp = 12)
+            ctrlRow.addView(secondaryButton("Rotate") {
+                enterManualRotation(1)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            })
+            ctrlRow.addView(secondaryButton("Dim Screen") { showDimScreen() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            })
+            ctrlRow.addView(dangerButton("Unload") {
+                destroyPlayerWebView()
+                toast("Player unloaded — RAM freed.")
+                renderCurrentView()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            })
+            contentContainer.addView(ctrlRow)
+        }
+
+        // Action Buttons Row 2 (Library actions)
+        val isSaved = library.saved.any { it.id == video.id }
+        val isQueued = queue.any { it.id == video.id }
+        val actRow = horizontalRow(topMarginDp = 10)
+        actRow.addView(toggleChipButton(if (isSaved) "Saved" else "Save", isSaved) {
+            toggleSave(video)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        })
+        actRow.addView(toggleChipButton(if (isQueued) "Queued" else "Queue", isQueued) {
+            toggleQueue(video)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        })
+        actRow.addView(secondaryButton("Folder") { showFolderDialog(video) }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        })
+        actRow.addView(secondaryButton("Copy") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("YouTube Link", "https://www.youtube.com/watch?v=${video.id}"))
+            toast("YouTube link copied.")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+        })
+        contentContainer.addView(actRow)
+
+        contentContainer.addView(
+            mutedBody(
+                "Tip: Inside the player gear icon, pick 480p or 360p to cut streaming data by up to 80% vs 1080p.",
+                topSpaceDp = 12,
+                bottomSpaceDp = 8
+            )
+        )
+
+        val vpnRow = horizontalRow(bottomMarginDp = 14)
+        vpnRow.addView(secondaryButton("Sign in (VPN)") {
+            openSignInSheet()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
+        })
+        vpnRow.addView(secondaryButton("Open in Browser") {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=${video.id}")))
+            }.onFailure {
+                toast("No browser app found to open this link.")
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+        })
+        contentContainer.addView(vpnRow)
+
+        // Queue
+        val qHeader = horizontalRow(bottomMarginDp = 6)
+        qHeader.addView(sectionLabel("Queue (${queue.size})").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (queue.isNotEmpty()) {
+            qHeader.addView(TextView(this).apply {
+                text = "Clear"
+                setTextColor(cTextMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    queue.clear()
+                    toast("Queue cleared.")
+                    renderCurrentView()
+                }
+            })
+        }
+        contentContainer.addView(qHeader)
+
+        if (queue.isEmpty()) {
+            contentContainer.addView(mutedBody("Queue is empty. Tap Queue on any video to line it up next."))
+        } else {
+            queue.forEach { qv -> contentContainer.addView(createVideoCard(qv)) }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun mountPlayerWebView(videoId: String) {
+        destroyPlayerWebView()
+        val wv = WebView(applicationContext).apply {
+            setBackgroundColor(Color.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.setSupportZoom(false)
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+
+            val cm = CookieManager.getInstance()
+            val allowSession = library.settings.useStandardEmbed
+            cm.setAcceptCookie(allowSession)
+            cm.setAcceptThirdPartyCookies(this, allowSession)
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val host = request?.url?.host?.lowercase().orEmpty()
+                    if (host.endsWith("youtube-nocookie.com") || host.endsWith("youtube.com") || host.endsWith("google.com")) {
+                        return false
+                    }
+                    // Keep navigation inside the player or hand off external URLs safely.
+                    request?.url?.let { uri ->
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null) return
+                    if (isManualFullscreen) {
+                        exitManualRotation(resetOrientation = false)
+                    }
+                    fullscreenView = view
+                    fullscreenCallback = callback
+                    fullscreenContainer.removeAllViews()
+                    fullscreenContainer.addView(
+                        view,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                    fullscreenContainer.addView(buildRotationControlsOverlay())
+                    fullscreenContainer.visibility = View.VISIBLE
+                    mainColumn.visibility = View.GONE
+                    manualRotationMode = if (manualRotationMode == 2) 2 else 1
+                    applyRequestedOrientation(manualRotationMode)
+                    hideSystemBars()
+                }
+
+                override fun onHideCustomView() {
+                    exitFullscreen()
+                }
+            }
+        }
+        val embedHost = if (library.settings.useStandardEmbed) "www.youtube.com" else "www.youtube-nocookie.com"
+        val embedHtml = """
+            <!doctype html>
+            <html>
+              <head>
+                <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0" />
+                <style>
+                  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+                  iframe{border:0;width:100%;height:100%;}
+                </style>
+              </head>
+              <body>
+                <iframe
+                  src="https://$embedHost/embed/$videoId?autoplay=1&rel=0&modestbranding=1&playsinline=1"
+                  allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
+                  allowfullscreen
+                ></iframe>
+              </body>
+            </html>
+        """.trimIndent()
+        wv.loadDataWithBaseURL("https://$embedHost", embedHtml, "text/html", "UTF-8", null)
+        activeWebView = wv
+    }
+
+    private fun applyRequestedOrientation(mode: Int) {
+        requestedOrientation = when (mode) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            2 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    private fun hideSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun buildRotationControlsOverlay(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            )
+            addView(secondaryButton("Flip 180°") {
+                manualRotationMode = if (manualRotationMode == 1) 2 else 1
+                applyRequestedOrientation(manualRotationMode)
+            }.apply {
+                alpha = 0.85f
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(36)
+                ).apply { marginEnd = dp(6) }
+            })
+            addView(secondaryButton("Portrait") {
+                if (isManualFullscreen) {
+                    exitManualRotation()
+                } else {
+                    exitFullscreen()
+                }
+            }.apply {
+                alpha = 0.85f
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(36)
+                )
+            })
+        }
+    }
+
+    private fun enterManualRotation(mode: Int) {
+        val wv = activeWebView ?: return
+        isManualFullscreen = true
+        manualRotationMode = mode
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.addView(
+            wv,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        fullscreenContainer.addView(buildRotationControlsOverlay())
+        fullscreenContainer.visibility = View.VISIBLE
+        mainColumn.visibility = View.GONE
+        applyRequestedOrientation(manualRotationMode)
+        hideSystemBars()
+    }
+
+    private fun exitManualRotation(resetOrientation: Boolean = true) {
+        if (!isManualFullscreen) return
+        isManualFullscreen = false
+        manualRotationMode = 0
+        val wv = activeWebView
+        if (wv != null) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        }
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.visibility = View.GONE
+        mainColumn.visibility = View.VISIBLE
+        if (resetOrientation) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            WindowCompat.getInsetsController(window, window.decorView)
+                .show(WindowInsetsCompat.Type.systemBars())
+        }
+        if (currentTab == AppTab.WATCH) {
+            renderCurrentView()
+        }
+    }
+
+    private fun destroyPlayerWebView() {
+        exitManualRotation(resetOrientation = false)
+        exitFullscreen()
+        manualRotationMode = 0
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        WindowCompat.getInsetsController(window, window.decorView)
+            .show(WindowInsetsCompat.Type.systemBars())
+        if (library.settings.useStandardEmbed) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
+        val wv = activeWebView ?: return
+        activeWebView = null
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv.stopLoading()
+        wv.loadUrl("about:blank")
+        wv.clearHistory()
+        wv.removeAllViews()
+        wv.destroy()
+    }
+
+    private fun hasYouTubeSessionCookies(): Boolean {
+        return try {
+            val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
+            cookies.contains("SID=") || cookies.contains("SAPISID=") || cookies.contains("LOGIN_INFO=")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openSignInSheet() {
+        closeSignInSheet()
+        destroyPlayerWebView()
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cCanvas)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val header = horizontalRow().apply {
+            setBackgroundColor(cCanvas)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        header.addView(TextView(this).apply {
+            text = "YouTube Sign-In (VPN)"
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(primaryButton("Done") {
+            cm.flush()
+            val signedIn = hasYouTubeSessionCookies()
+            if (signedIn && !library.settings.useStandardEmbed) {
+                library = library.copy(settings = library.settings.copy(useStandardEmbed = true))
+                store.save(library)
+            }
+            closeSignInSheet()
+            toast(
+                if (signedIn) "Session saved — Standard YouTube embed enabled."
+                else "Closed sign-in. You can retry or switch VPN server."
+            )
+            renderCurrentView()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            )
+        })
+        wrapper.addView(header)
+        wrapper.addView(hairline())
+
+        wrapper.addView(TextView(this).apply {
+            text = "TubeLite never reads or stores your password. Cookies stay in Android System WebView only. Note: Google sometimes blocks login inside embedded WebViews for security."
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setBackgroundColor(cSurface)
+        })
+        wrapper.addView(hairline())
+
+        val wv = WebView(this).apply {
+            setBackgroundColor(cCanvas)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cm.setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val host = request?.url?.host?.lowercase().orEmpty()
+                    val allowed = host.endsWith("google.com") ||
+                        host.endsWith("youtube.com") ||
+                        host.endsWith("gstatic.com") ||
+                        host.endsWith("googleapis.com") ||
+                        host.endsWith("googleusercontent.com")
+                    if (allowed) return false
+                    request?.url?.let { uri ->
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                    return true
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        wv.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com")
+        signInWebView = wv
+        wrapper.addView(wv)
+
+        signInContainer.removeAllViews()
+        signInContainer.addView(wrapper)
+        signInContainer.visibility = View.VISIBLE
+        ViewCompat.setOnApplyWindowInsetsListener(wrapper) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+    }
+
+    private fun closeSignInSheet() {
+        val wv = signInWebView
+        signInWebView = null
+        if (wv != null) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.clearHistory()
+            wv.removeAllViews()
+            wv.destroy()
+        }
+        if (::signInContainer.isInitialized) {
+            signInContainer.removeAllViews()
+            signInContainer.visibility = View.GONE
+        }
+    }
+
+    private fun clearSignInSession() {
+        closeSignInSheet()
+        destroyPlayerWebView()
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+            WebStorage.getInstance().deleteAllData()
+        }
+        library = library.copy(settings = library.settings.copy(useStandardEmbed = false))
+        store.save(library)
+        toast("Signed out — cookies cleared and back in no-cookie mode.")
+        renderCurrentView()
+    }
+
+    private fun exitFullscreen() {
+        if (fullscreenView == null) return
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.visibility = View.GONE
+        mainColumn.visibility = View.VISIBLE
+        fullscreenView = null
+        fullscreenCallback?.onCustomViewHidden()
+        fullscreenCallback = null
+        manualRotationMode = 0
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        WindowCompat.getInsetsController(window, window.decorView)
+            .show(WindowInsetsCompat.Type.systemBars())
+        if (currentTab == AppTab.WATCH) {
+            renderCurrentView()
+        }
+    }
+
+    private fun showDimScreen() {
+        dimOverlay.visibility = View.VISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun hideDimScreen() {
+        dimOverlay.visibility = View.GONE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // ----------------------------- LIBRARY -----------------------------
+
+    private fun renderLibraryView() {
+        contentContainer.addView(heading("Local Library"))
+        contentContainer.addView(
+            mutedBody("Stored on this device only. Compatible with TubeLite Web JSON backups.", bottomSpaceDp = 12)
+        )
+
+        val backupRow = horizontalRow(bottomMarginDp = 12)
+        backupRow.addView(secondaryButton("Export JSON") {
+            exportLauncher.launch("tubelite-library.json")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) }
+        })
+        backupRow.addView(secondaryButton("Import JSON") {
+            importLauncher.launch(arrayOf("application/json", "*/*"))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+        })
+        contentContainer.addView(backupRow)
+
+        val segRow = horizontalRow(bottomMarginDp = 12)
+        segRow.addView(toggleChipButton("Saved (${library.saved.size})", currentLibraryTab == LibraryTab.SAVED) {
+            currentLibraryTab = LibraryTab.SAVED
+            renderCurrentView()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
+        })
+        segRow.addView(toggleChipButton("History (${library.history.size})", currentLibraryTab == LibraryTab.HISTORY) {
+            currentLibraryTab = LibraryTab.HISTORY
+            renderCurrentView()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
+        })
+        segRow.addView(toggleChipButton("Folders (${library.collections.size})", currentLibraryTab == LibraryTab.FOLDERS) {
+            currentLibraryTab = LibraryTab.FOLDERS
+            renderCurrentView()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+        })
+        contentContainer.addView(segRow)
+
+        val filterInput = EditText(this).apply {
+            hint = "Filter library…"
+            setHintTextColor(cTextDim)
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setText(libraryFilter)
+            singleLine = true
+            background = roundedBox(cSurface, cHairline, 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(42)
+            ).apply { bottomMargin = dp(12) }
+        }
+        filterInput.setOnEditorActionListener { _, _, _ ->
+            libraryFilter = filterInput.text.toString().trim()
+            renderCurrentView()
+            true
+        }
+        contentContainer.addView(filterInput)
+
+        val q = libraryFilter.lowercase()
+        when (currentLibraryTab) {
+            LibraryTab.SAVED -> {
+                val items = library.saved.filter {
+                    q.isEmpty() || it.title.lowercase().contains(q) || it.channel.lowercase().contains(q)
+                }
+                if (items.isEmpty()) {
+                    contentContainer.addView(infoCard("No saved videos yet", "Tap Save on any video to keep it here offline."))
+                } else {
+                    items.forEach { contentContainer.addView(createVideoCard(it)) }
+                }
+            }
+            LibraryTab.HISTORY -> {
+                if (library.history.isNotEmpty()) {
+                    contentContainer.addView(secondaryButton("Clear History") {
+                        AlertDialog.Builder(this)
+                            .setTitle("Clear watch history?")
+                            .setPositiveButton("Clear") { _, _ ->
+                                library = library.copy(history = emptyList())
+                                store.save(library)
+                                toast("History cleared.")
+                                renderCurrentView()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            dp(38)
+                        ).apply { bottomMargin = dp(10) }
+                    })
+                }
+                val items = library.history.filter {
+                    q.isEmpty() || it.title.lowercase().contains(q) || it.channel.lowercase().contains(q)
+                }
+                if (items.isEmpty()) {
+                    contentContainer.addView(infoCard("Watch history is empty", "Opened videos are stored locally (up to 60 items)."))
+                } else {
+                    items.forEach { v ->
+                        contentContainer.addView(createVideoCard(v, onRemove = {
+                            library = library.copy(history = library.history.filterNot { it.id == v.id })
+                            store.save(library)
+                            renderCurrentView()
+                        }))
+                    }
+                }
+            }
+            LibraryTab.FOLDERS -> {
+                val addRow = horizontalRow(bottomMarginDp = 12)
+                val folderInput = EditText(this).apply {
+                    hint = "New folder (e.g. Study)"
+                    setHintTextColor(cTextDim)
+                    setTextColor(cTextPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    singleLine = true
+                    background = roundedBox(cSurface, cHairline, 10)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) }
+                }
+                addRow.addView(folderInput)
+                addRow.addView(primaryButton("Add") {
+                    val name = folderInput.text.toString().trim()
+                    if (name.isNotEmpty()) {
+                        val col = CollectionFolder("col_${System.currentTimeMillis()}", name, emptyList())
+                        library = library.copy(collections = listOf(col) + library.collections)
+                        selectedCollectionId = col.id
+                        store.save(library)
+                        toast("Folder \"$name\" created.")
+                        renderCurrentView()
+                    }
+                })
+                contentContainer.addView(addRow)
+
+                if (library.collections.isEmpty()) {
+                    contentContainer.addView(infoCard("No local folders yet", "Group videos without signing in online."))
+                } else {
+                    val selected = library.collections.find { it.id == selectedCollectionId } ?: library.collections.first()
+                    selectedCollectionId = selected.id
+                    val chipRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    library.collections.forEach { col ->
+                        chipRow.addView(toggleChipButton("${col.name} (${col.videoIds.size})", col.id == selected.id) {
+                            selectedCollectionId = col.id
+                            renderCurrentView()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                dp(38)
+                            ).apply { marginEnd = dp(6) }
+                        })
+                    }
+                    contentContainer.addView(android.widget.HorizontalScrollView(this).apply {
+                        isHorizontalScrollBarEnabled = false
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(12) }
+                        addView(chipRow)
+                    })
+
+                    val lookup = (library.history + library.saved).associateBy { it.id }
+                    val videos = selected.videoIds.mapNotNull { lookup[it] }
+                    contentContainer.addView(dangerButton("Delete Folder \"${selected.name}\"") {
+                        library = library.copy(collections = library.collections.filterNot { it.id == selected.id })
+                        selectedCollectionId = null
+                        store.save(library)
+                        toast("Folder deleted.")
+                        renderCurrentView()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            dp(38)
+                        ).apply { bottomMargin = dp(10) }
+                    })
+
+                    if (videos.isEmpty()) {
+                        contentContainer.addView(mutedBody("No videos in this folder yet."))
+                    } else {
+                        videos.forEach { v ->
+                            contentContainer.addView(createVideoCard(v, onRemove = {
+                                val updated = library.collections.map { c ->
+                                    if (c.id == selected.id) c.copy(videoIds = c.videoIds.filterNot { it == v.id }) else c
+                                }
+                                library = library.copy(collections = updated)
+                                store.save(library)
+                                renderCurrentView()
+                            }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ----------------------------- EFFICIENCY -----------------------------
+
+    private fun renderEfficiencyView() {
+        contentContainer.addView(heading("Efficiency & Native RAM"))
+        contentContainer.addView(
+            mutedBody("Real on-device measurements for this standalone Android APK (zero Chrome app dependency).", bottomSpaceDp = 14)
+        )
+
+        val memInfo = Debug.MemoryInfo()
+        Debug.getMemoryInfo(memInfo)
+        val pssMb = memInfo.totalPss / 1024.0
+        val cacheKb = ThumbnailLoader.cacheBytes() / 1024.0
+        val storageKb = store.storageBytes() / 1024.0
+
+        val statsCard = cardContainer(cSurface, cHairline).apply {
+            addView(sectionLabel("Live Android Footprint"))
+            addView(metricRow("App Total RAM (PSS)", String.format("%.1f MB", pssMb)))
+            addView(metricRow("Active WebViews", "${if (activeWebView != null) 1 else 0}"))
+            addView(metricRow("Thumbnail RAM Cache", String.format("%.0f KB (2 MB max)", cacheKb)))
+            addView(metricRow("Local Storage JSON", String.format("%.1f KB", storageKb)))
+            addView(secondaryButton("Refresh & Trim Image Cache") {
+                ThumbnailLoader.clear()
+                renderCurrentView()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(40)
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        contentContainer.addView(statsCard)
+
+        val s = library.settings
+        val controlsCard = cardContainer(cSurface, cHairline, topMarginDp = 12).apply {
+            addView(sectionLabel("Data Saver Controls"))
+            addView(toggleChipButton("Data Saver Preset: ${if (s.dataSaverPreset) "ON" else "OFF"}", s.dataSaverPreset) {
+                val enable = !s.dataSaverPreset
+                val next = if (enable) {
+                    s.copy(
+                        thumbnailMode = ThumbnailMode.LOW,
+                        resultCap = 10,
+                        autoUnloadOnHide = true,
+                        dataSaverPreset = true
+                    )
+                } else {
+                    s.copy(thumbnailMode = ThumbnailMode.STANDARD, resultCap = 20, dataSaverPreset = false)
+                }
+                library = library.copy(settings = next)
+                store.save(library)
+                toast(if (enable) "Data Saver enabled." else "Data Saver disabled.")
+                renderCurrentView()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(42)
+                ).apply { bottomMargin = dp(10) }
+            })
+
+            addView(mutedBody("Thumbnail quality:", bottomSpaceDp = 6))
+            val thumbRow = horizontalRow(bottomMarginDp = 10)
+            ThumbnailMode.entries.forEachIndexed { idx, mode ->
+                thumbRow.addView(toggleChipButton(mode.label, s.thumbnailMode == mode) {
+                    val next = s.copy(
+                        thumbnailMode = mode,
+                        dataSaverPreset = mode == ThumbnailMode.LOW && s.resultCap == 10 && s.autoUnloadOnHide
+                    )
+                    library = library.copy(settings = next)
+                    store.save(library)
+                    renderCurrentView()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                        if (idx < ThumbnailMode.entries.lastIndex) marginEnd = dp(6)
+                    }
+                })
+            }
+            addView(thumbRow)
+
+            addView(mutedBody("Search result cap:", bottomSpaceDp = 6))
+            val capRow = horizontalRow(bottomMarginDp = 10)
+            listOf(10, 20, 30).forEachIndexed { idx, cap ->
+                capRow.addView(toggleChipButton("$cap items", s.resultCap == cap) {
+                    val next = s.copy(
+                        resultCap = cap,
+                        dataSaverPreset = s.thumbnailMode == ThumbnailMode.LOW && cap == 10 && s.autoUnloadOnHide
+                    )
+                    library = library.copy(settings = next)
+                    store.save(library)
+                    renderCurrentView()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                        if (idx < 2) marginEnd = dp(6)
+                    }
+                })
+            }
+            addView(capRow)
+
+            addView(toggleChipButton("Auto-Unload on Background: ${if (s.autoUnloadOnHide) "ON" else "OFF"}", s.autoUnloadOnHide) {
+                val nextVal = !s.autoUnloadOnHide
+                val next = s.copy(
+                    autoUnloadOnHide = nextVal,
+                    dataSaverPreset = s.thumbnailMode == ThumbnailMode.LOW && s.resultCap == 10 && nextVal
+                )
+                library = library.copy(settings = next)
+                store.save(library)
+                renderCurrentView()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(42)
+                )
+            })
+        }
+        contentContainer.addView(controlsCard)
+
+        val signedIn = hasYouTubeSessionCookies()
+        val vpnCard = cardContainer(cSurface, cHairline, topMarginDp = 12).apply {
+            addView(sectionLabel("VPN & Optional YouTube Sign-In"))
+            addView(metricRow("Session status", if (signedIn) "Cookies active" else "Guest mode"))
+            addView(
+                mutedBody(
+                    "If a VPN triggers \"Sign in to confirm you're not a bot\", enable Standard Embed and optionally sign in. Google sometimes restricts embedded WebView login for security — if blocked, switch VPN server or use Open in Browser on the video.",
+                    bottomSpaceDp = 10
+                )
+            )
+            addView(toggleChipButton(
+                "Standard YouTube Embed (VPN): ${if (s.useStandardEmbed) "ON" else "OFF"}",
+                s.useStandardEmbed
+            ) {
+                val next = s.copy(useStandardEmbed = !s.useStandardEmbed)
+                library = library.copy(settings = next)
+                store.save(library)
+                toast(if (next.useStandardEmbed) "Using youtube.com embed with cookies." else "Using privacy youtube-nocookie.com embed.")
+                renderCurrentView()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(42)
+                ).apply { bottomMargin = dp(8) }
+            })
+            val authRow = horizontalRow()
+            authRow.addView(primaryButton("Sign In to YouTube") {
+                openSignInSheet()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
+            })
+            authRow.addView(secondaryButton("Sign Out / Clear") {
+                clearSignInSession()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            })
+            addView(authRow)
+        }
+        contentContainer.addView(vpnCard)
+
+        val resetCard = cardContainer(cSurface, cHairline, topMarginDp = 12).apply {
+            addView(sectionLabel("Reset Local Data"))
+            addView(mutedBody("Clears ${library.saved.size} saved videos, ${library.history.size} history items, and folders.", bottomSpaceDp = 10))
+            addView(dangerButton("Clear All Data") {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Clear all TubeLite data?")
+                    .setPositiveButton("Reset") { _, _ ->
+                        destroyPlayerWebView()
+                        activeVideo = null
+                        queue.clear()
+                        searchResults = emptyList()
+                        lastQuery = ""
+                        ThumbnailLoader.clear()
+                        library = store.clearAll()
+                        toast("All local data cleared.")
+                        renderCurrentView()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            })
+        }
+        contentContainer.addView(resetCard)
+    }
+
+    // ----------------------------- UI HELPERS -----------------------------
+
+    private fun createVideoCard(video: VideoItem, onRemove: (() -> Unit)? = null): LinearLayout {
+        val isSaved = library.saved.any { it.id == video.id }
+        val isQueued = queue.any { it.id == video.id }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(cSurface, cHairline, 10)
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val top = horizontalRow()
+        top.setOnClickListener { openVideo(video) }
+        val thumbUrl = YouTubeClient.getListThumbnailUrl(video.id, library.settings.thumbnailMode)
+        if (thumbUrl != null) {
+            val img = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBox(cElevated, cHairline, 6)
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(dp(104), dp(58)).apply {
+                    marginEnd = dp(10)
+                }
+            }
+            ThumbnailLoader.loadInto(img, thumbUrl)
+            top.addView(img)
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = video.title
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val meta = listOfNotNull(
+            video.channel.ifEmpty { null },
+            video.duration.ifEmpty { null },
+            video.views.ifEmpty { null }
+        ).joinToString(" · ")
+        textCol.addView(TextView(this).apply {
+            text = meta
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
+        })
+        top.addView(textCol)
+        card.addView(top)
+
+        val actions = horizontalRow(topMarginDp = 8)
+        actions.addView(TextView(this).apply {
+            text = "▶ Open"
+            setTextColor(cAccent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setPadding(dp(2), dp(6), dp(12), dp(6))
+            setOnClickListener { openVideo(video) }
+        })
+        actions.addView(TextView(this).apply {
+            text = if (isSaved) "Saved" else "Save"
+            setTextColor(if (isSaved) cAccent else cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { toggleSave(video) }
+        })
+        actions.addView(TextView(this).apply {
+            text = if (isQueued) "Queued" else "Queue"
+            setTextColor(if (isQueued) cAccent else cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { toggleQueue(video) }
+        })
+        if (onRemove != null) {
+            actions.addView(TextView(this).apply {
+                text = "Remove"
+                setTextColor(cDangerText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(10), dp(6), dp(4), dp(6))
+                setOnClickListener { onRemove() }
+            })
+        }
+        card.addView(actions)
+        return card
+    }
+
+    private fun toggleSave(video: VideoItem) {
+        val exists = library.saved.any { it.id == video.id }
+        val next = if (exists) {
+            library.saved.filterNot { it.id == video.id }
+        } else {
+            listOf(video.copy(addedAt = System.currentTimeMillis())) + library.saved
+        }
+        library = library.copy(saved = next)
+        store.save(library)
+        toast(if (exists) "Removed from Saved." else "Saved to Library.")
+        renderCurrentView()
+    }
+
+    private fun toggleQueue(video: VideoItem) {
+        val exists = queue.any { it.id == video.id }
+        if (exists) {
+            queue.removeAll { it.id == video.id }
+            toast("Removed from Queue.")
+        } else {
+            queue.add(video)
+            toast("Added to Queue.")
+        }
+        renderCurrentView()
+    }
+
+    private fun showFolderDialog(video: VideoItem) {
+        val names = library.collections.map { it.name }.toTypedArray()
+        if (names.isEmpty()) {
+            val input = EditText(this).apply { hint = "Folder name (e.g. Study)" }
+            AlertDialog.Builder(this)
+                .setTitle("Create folder")
+                .setView(input)
+                .setPositiveButton("Create") { _, _ ->
+                    val name = input.text.toString().trim()
+                    if (name.isNotEmpty()) {
+                        addToNewFolder(name, video)
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add to folder")
+            .setItems(names) { _, which ->
+                val col = library.collections[which]
+                val updated = library.collections.map { c ->
+                    if (c.id == col.id && !c.videoIds.contains(video.id)) {
+                        c.copy(videoIds = listOf(video.id) + c.videoIds)
+                    } else c
+                }
+                val saved = if (library.saved.any { it.id == video.id }) library.saved
+                else listOf(video.copy(addedAt = System.currentTimeMillis())) + library.saved
+                library = library.copy(saved = saved, collections = updated)
+                store.save(library)
+                toast("Added to \"${col.name}\".")
+            }
+            .setNeutralButton("New Folder") { _, _ ->
+                val input = EditText(this).apply { hint = "Folder name" }
+                AlertDialog.Builder(this)
+                    .setTitle("Create folder")
+                    .setView(input)
+                    .setPositiveButton("Create") { _, _ ->
+                        val name = input.text.toString().trim()
+                        if (name.isNotEmpty()) addToNewFolder(name, video)
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addToNewFolder(name: String, video: VideoItem) {
+        val col = CollectionFolder("col_${System.currentTimeMillis()}", name, listOf(video.id))
+        val saved = if (library.saved.any { it.id == video.id }) library.saved
+        else listOf(video.copy(addedAt = System.currentTimeMillis())) + library.saved
+        library = library.copy(saved = saved, collections = listOf(col) + library.collections)
+        store.save(library)
+        toast("Added to \"$name\".")
+    }
+
+    private fun heading(text: String) = TextView(this).apply {
+        this.text = text
+        setTextColor(cTextPrimary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        setPadding(0, 0, 0, dp(4))
+    }
+
+    private fun sectionLabel(text: String) = TextView(this).apply {
+        this.text = text
+        setTextColor(cTextPrimary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        setPadding(0, dp(4), 0, dp(8))
+    }
+
+    private fun mutedBody(text: String, topSpaceDp: Int = 0, bottomSpaceDp: Int = 0) = TextView(this).apply {
+        this.text = text
+        setTextColor(cTextMuted)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setPadding(0, dp(topSpaceDp), 0, dp(bottomSpaceDp))
+    }
+
+    private fun metricRow(label: String, value: String) = horizontalRow(bottomMarginDp = 6).apply {
+        addView(TextView(this@MainActivity).apply {
+            text = label
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = value
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.MONOSPACE
+        })
+    }
+
+    private fun infoCard(title: String, body: String) = cardContainer(cSurface, cHairline, topMarginDp = 12).apply {
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            setTextColor(cTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = body
+            setTextColor(cTextMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(4), 0, 0)
+        })
+    }
+
+    private fun cardContainer(fill: Int, stroke: Int, topMarginDp: Int = 0) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = roundedBox(fill, stroke, 12)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(topMarginDp) }
+    }
+
+    private fun primaryButton(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(cTextPrimary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        background = roundedBox(cAccent, cAccent, 10)
+        setPadding(dp(14), 0, dp(14), 0)
+        minHeight = dp(42)
+        setOnClickListener { onClick() }
+    }
+
+    private fun secondaryButton(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(cTextPrimary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        background = roundedBox(cElevated, cHairline, 10)
+        setPadding(dp(12), 0, dp(12), 0)
+        minHeight = dp(40)
+        setOnClickListener { onClick() }
+    }
+
+    private fun dangerButton(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(cDangerText)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        background = roundedBox(cDangerBg, cDangerBorder, 10)
+        setPadding(dp(12), 0, dp(12), 0)
+        minHeight = dp(40)
+        setOnClickListener { onClick() }
+    }
+
+    private fun toggleChipButton(label: String, active: Boolean, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(if (active) cTextPrimary else cTextMuted)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        background = roundedBox(if (active) cHairline else cSurface, if (active) cAccent else cHairline, 10)
+        setPadding(dp(10), 0, dp(10), 0)
+        minHeight = dp(40)
+        setOnClickListener { onClick() }
+    }
+
+    private fun horizontalRow(topMarginDp: Int = 0, bottomMarginDp: Int = 0) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(topMarginDp)
+            bottomMargin = dp(bottomMarginDp)
+        }
+    }
+
+    private fun hairline() = View(this).apply {
+        setBackgroundColor(cHairline)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+    }
+
+    private fun roundedBox(fillColor: Int, strokeColor: Int, radiusDp: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(fillColor)
+        setStroke(1, strokeColor)
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun readClipboardText(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).coerceToText(this)?.toString()
+    }
+
+    private fun hideKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+}
