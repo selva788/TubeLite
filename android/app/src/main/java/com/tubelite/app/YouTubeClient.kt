@@ -15,8 +15,57 @@ import java.net.URLEncoder
  */
 object YouTubeClient {
     private val ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
+    private val PLAYLIST_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,64}$")
     private val URL_IN_TEXT_REGEX = Regex("https?://\\S+")
     private const val TIMEOUT_MS = 9000
+
+    fun formatSeconds(totalSec: Int): String {
+        val safe = totalSec.coerceAtLeast(0)
+        val hours = safe / 3600
+        val mins = (safe % 3600) / 60
+        val secs = safe % 60
+        return if (hours > 0) {
+            String.format("%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format("%d:%02d", mins, secs)
+        }
+    }
+
+    fun parsePlaylistId(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+        val candidateRaw = URL_IN_TEXT_REGEX.find(trimmed)?.value ?: trimmed
+        val candidate = if (
+            !candidateRaw.startsWith("http://", ignoreCase = true) &&
+            !candidateRaw.startsWith("https://", ignoreCase = true) &&
+            candidateRaw.contains("youtube.com", ignoreCase = true)
+        ) {
+            "https://$candidateRaw"
+        } else {
+            candidateRaw
+        }
+        return try {
+            val uri = URI(candidate)
+            val host = (uri.host ?: return null)
+                .lowercase()
+                .removePrefix("www.")
+                .removePrefix("m.")
+            if (host != "youtube.com" && host != "music.youtube.com" && host != "youtube-nocookie.com") {
+                return null
+            }
+            val query = uri.rawQuery.orEmpty()
+            for (pair in query.split("&")) {
+                val idx = pair.indexOf('=')
+                if (idx > 0 && pair.substring(0, idx) == "list") {
+                    val listId = pair.substring(idx + 1)
+                    if (PLAYLIST_ID_REGEX.matches(listId)) return listId
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun parseVideoId(rawInput: String): String? {
         val trimmed = rawInput.trim()
@@ -260,6 +309,81 @@ object YouTubeClient {
             val value = node.opt(key)
             if (value is JSONObject || value is JSONArray) {
                 collectVideoRenderers(value, out, seen, limit)
+                if (out.size >= limit) return
+            }
+        }
+    }
+
+    fun fetchPlaylistVideos(playlistId: String, limit: Int): Pair<String, List<VideoItem>> {
+        val url = "https://www.youtube.com/playlist?list=${URLEncoder.encode(playlistId, "UTF-8")}"
+        val html = httpGet(
+            url,
+            headers = mapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 11; POCO M2 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Mobile Safari/537.36",
+                "Accept-Language" to "en-US,en;q=0.9",
+                "Cookie" to "CONSENT=YES+1"
+            )
+        )
+        val initialJson = extractInitialDataJson(html)
+            ?: throw IllegalStateException("Could not parse YouTube playlist.")
+        val root = JSONObject(initialJson)
+        val title = root.optJSONObject("metadata")
+            ?.optJSONObject("playlistMetadataRenderer")
+            ?.optString("title", "")
+            ?.trim()
+            .orEmpty()
+            .ifEmpty { "Imported Playlist" }
+        val out = ArrayList<VideoItem>(limit)
+        val seen = HashSet<String>()
+        collectPlaylistRenderers(root, out, seen, limit.coerceIn(1, 30))
+        return title to out
+    }
+
+    private fun collectPlaylistRenderers(
+        node: Any?,
+        out: MutableList<VideoItem>,
+        seen: MutableSet<String>,
+        limit: Int
+    ) {
+        if (node == null || out.size >= limit) return
+        if (node is JSONArray) {
+            for (i in 0 until node.length()) {
+                collectPlaylistRenderers(node.opt(i), out, seen, limit)
+                if (out.size >= limit) return
+            }
+            return
+        }
+        if (node !is JSONObject) return
+
+        val pvr = node.optJSONObject("playlistVideoRenderer")
+        if (pvr != null) {
+            val id = pvr.optString("videoId", "")
+            if (id.isNotEmpty() && ID_REGEX.matches(id) && seen.add(id)) {
+                val title = extractText(pvr.opt("title")).trim()
+                val channel = extractText(pvr.opt("shortBylineText")).trim().ifEmpty { "YouTube" }
+                val duration = extractText(pvr.opt("lengthText")).trim()
+                if (title.isNotEmpty()) {
+                    out.add(
+                        VideoItem(
+                            id = id,
+                            title = title,
+                            channel = channel,
+                            duration = duration,
+                            views = "",
+                            thumbnailUrl = "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+                        )
+                    )
+                }
+            }
+            return
+        }
+
+        val keys = node.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = node.opt(key)
+            if (value is JSONObject || value is JSONArray) {
+                collectPlaylistRenderers(value, out, seen, limit)
                 if (out.size >= limit) return
             }
         }

@@ -90,10 +90,25 @@ export function StandaloneApkPanel() {
               <td className="py-2.5 text-[#fafafa]">Native ACTION_SEND + deep links</td>
             </tr>
             <tr>
+              <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Background audio bar</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">None (unloads on nav)</td>
+              <td className="py-2.5 text-[#fafafa]">Persistent Audio-Only Mini-Bar + Sleep Timer</td>
+            </tr>
+            <tr>
+              <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Playlists &amp; resume</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">Single video only</td>
+              <td className="py-2.5 text-[#fafafa]">Playlist URL import, Queue Next &amp; Resume</td>
+            </tr>
+            <tr>
+              <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Rotation &amp; VPN</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">Manual embed toggle</td>
+              <td className="py-2.5 text-[#fafafa]">In-app Rotate + one-tap VPN / Sign-In</td>
+            </tr>
+            <tr>
               <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Video playback engine</td>
               <td className="py-2.5 pr-4 text-[#a1a1aa]">Chrome iframe</td>
               <td className="py-2.5 text-[#a1a1aa]">
-                1 lazy OS Android System WebView (0 until Play, destroyed on Unload/Back)
+                1 lazy OS Android System WebView (0 until Play, destroyed on Unload/Sleep)
               </td>
             </tr>
           </tbody>

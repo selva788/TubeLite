@@ -126,6 +126,7 @@ class TubeLiteStore(context: Context) {
         put("views", v.views)
         put("thumbnailUrl", v.thumbnailUrl)
         if (v.addedAt > 0L) put("addedAt", v.addedAt)
+        if (v.resumeSeconds > 0) put("resumeSeconds", v.resumeSeconds)
     }
 
     private fun parseVideos(arr: JSONArray?): List<VideoItem> {
@@ -147,7 +148,8 @@ class TubeLiteStore(context: Context) {
                         "thumbnailUrl",
                         "https://i.ytimg.com/vi/$id/mqdefault.jpg"
                     ),
-                    addedAt = obj.optLong("addedAt", 0L)
+                    addedAt = obj.optLong("addedAt", 0L),
+                    resumeSeconds = obj.optInt("resumeSeconds", 0).coerceAtLeast(0)
                 )
             )
         }

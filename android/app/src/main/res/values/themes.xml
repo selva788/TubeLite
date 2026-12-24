@@ -6,7 +6,6 @@
         <item name="android:statusBarColor">@color/tl_canvas</item>
         <item name="android:navigationBarColor">@color/tl_canvas</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
         <item name="colorPrimary">@color/tl_accent</item>
         <item name="colorPrimaryDark">@color/tl_canvas</item>
         <item name="colorAccent">@color/tl_accent</item>

@@ -21,7 +21,8 @@ data class VideoItem(
     val duration: String = "",
     val views: String = "",
     val thumbnailUrl: String = "https://i.ytimg.com/vi/$id/mqdefault.jpg",
-    val addedAt: Long = 0L
+    val addedAt: Long = 0L,
+    val resumeSeconds: Int = 0
 )
 
 data class CollectionFolder(
