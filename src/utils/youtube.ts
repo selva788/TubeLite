@@ -1,6 +1,7 @@
 import type {ThumbnailMode} from '../types';
 
 const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+const PLAYLIST_ID_RE = /^[a-zA-Z0-9_-]{10,64}$/;
 
 /**
  * Extracts a valid 11-character YouTube video ID from standard watch, youtu.be,
@@ -43,6 +44,56 @@ export function parseYouTubeVideoId(input: string): string | null {
   }
 
   return null;
+}
+
+const RAW_PLAYLIST_ID_RE = /^(?:PL|UU|FL|RD|OLAK5uy_)[a-zA-Z0-9_-]{8,60}$/;
+
+/**
+ * Extracts a valid YouTube playlist ID from a URL containing ?list=... or a raw playlist ID.
+ */
+export function parseYouTubePlaylistId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  if (RAW_PLAYLIST_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate) && /(?:youtube\.com|youtu\.be)/i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+
+  try {
+    const url = new URL(candidate);
+    const host = url.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+    if (
+      host !== 'youtube.com' &&
+      host !== 'youtube-nocookie.com' &&
+      host !== 'music.youtube.com' &&
+      host !== 'youtu.be'
+    ) {
+      return null;
+    }
+    const listParam = url.searchParams.get('list');
+    if (listParam && PLAYLIST_ID_RE.test(listParam)) {
+      return listParam;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+export function formatSeconds(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export function getThumbnailForMode(videoId: string, mode: ThumbnailMode): string | null {

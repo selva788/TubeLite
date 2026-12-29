@@ -50,7 +50,13 @@ export function clearAllStoredData(): StoredLibrary {
 }
 
 export function recordHistoryItem(history: VideoItem[], video: VideoItem): VideoItem[] {
-  const entry: VideoItem = {...video, addedAt: Date.now()};
+  const existing = history.find((item) => item.id === video.id);
+  const resumeSeconds = Math.max(video.resumeSeconds ?? 0, existing?.resumeSeconds ?? 0);
+  const entry: VideoItem = {
+    ...video,
+    addedAt: Date.now(),
+    ...(resumeSeconds > 0 ? {resumeSeconds} : {}),
+  };
   const filtered = history.filter((item) => item.id !== video.id);
   return [entry, ...filtered].slice(0, MAX_HISTORY);
 }
@@ -88,6 +94,7 @@ export function sanitizeImportedLibrary(raw: unknown): Partial<StoredLibrary> | 
       autoUnloadOnHide: typeof s.autoUnloadOnHide === 'boolean' ? s.autoUnloadOnHide : DEFAULT_SETTINGS.autoUnloadOnHide,
       dataSaverPreset: typeof s.dataSaverPreset === 'boolean' ? s.dataSaverPreset : DEFAULT_SETTINGS.dataSaverPreset,
       useStandardEmbed: typeof s.useStandardEmbed === 'boolean' ? s.useStandardEmbed : DEFAULT_SETTINGS.useStandardEmbed,
+      youtubeSignedIn: typeof s.youtubeSignedIn === 'boolean' ? s.youtubeSignedIn : DEFAULT_SETTINGS.youtubeSignedIn,
       preferredQuality:
         s.preferredQuality === 'auto' ||
         s.preferredQuality === 'hd1080' ||

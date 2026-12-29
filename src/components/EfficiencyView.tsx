@@ -11,6 +11,8 @@ interface EfficiencyViewProps {
   historyCount: number;
   onUpdateSettings: (patch: Partial<EfficiencySettings>) => void;
   onToggleDataSaverPreset: () => void;
+  onOpenSignInModal: () => void;
+  onSwitchGuestMode: () => void;
   onResetAllData: () => void;
 }
 
@@ -81,6 +83,8 @@ export function EfficiencyView({
   historyCount,
   onUpdateSettings,
   onToggleDataSaverPreset,
+  onOpenSignInModal,
+  onSwitchGuestMode,
   onResetAllData,
 }: EfficiencyViewProps) {
   const [metrics, setMetrics] = useState<LiveMetrics>(() => measureFootprint());
@@ -118,7 +122,7 @@ export function EfficiencyView({
             <div className="space-y-1">
               <h2 className="text-sm font-semibold text-[#fafafa]">Data Saver Preset</h2>
               <p className="text-xs leading-relaxed text-[#a1a1aa]">
-                Sets Low (120p) thumbnails, caps results at 10 items, and auto-unloads playback when backgrounded.
+                Sets Low (120p) thumbnails, caps results at 10 items, and turns off background playback to auto-unload when minimized.
               </p>
             </div>
             <button
@@ -194,29 +198,31 @@ export function EfficiencyView({
 
           <div className="flex items-start justify-between gap-4 border-t border-[#27272a] pt-4">
             <div className="space-y-1">
-              <p className="text-xs font-semibold text-[#fafafa]">Auto-Unload on Background</p>
+              <p className="text-xs font-semibold text-[#fafafa]">Allow Background Playback</p>
               <p className="text-xs leading-relaxed text-[#a1a1aa]">
-                Unmounts the video iframe whenever you switch apps or lock your screen, freeing player RAM immediately.
+                Keeps the player running when you minimize the window or switch tabs on PC. When Off, TubeLite auto-unloads the iframe on background to save RAM.
               </p>
             </div>
             <button
               type="button"
               role="switch"
-              aria-checked={settings.autoUnloadOnHide}
+              aria-checked={!settings.autoUnloadOnHide}
               onClick={() => {
-                const next = !settings.autoUnloadOnHide;
+                const nextAllowBackground = settings.autoUnloadOnHide;
+                const nextAutoUnload = !nextAllowBackground;
                 onUpdateSettings({
-                  autoUnloadOnHide: next,
-                  dataSaverPreset: settings.thumbnailMode === 'low' && settings.resultCap === 10 && next,
+                  autoUnloadOnHide: nextAutoUnload,
+                  dataSaverPreset:
+                    settings.thumbnailMode === 'low' && settings.resultCap === 10 && nextAutoUnload,
                 });
               }}
               className={`min-h-[36px] w-14 shrink-0 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
-                settings.autoUnloadOnHide
+                !settings.autoUnloadOnHide
                   ? 'border-[#ef4444] bg-[#ef4444] text-[#fafafa]'
                   : 'border-[#27272a] bg-[#18181b] text-[#a1a1aa]'
               }`}
             >
-              {settings.autoUnloadOnHide ? 'On' : 'Off'}
+              {!settings.autoUnloadOnHide ? 'On' : 'Off'}
             </button>
           </div>
 
@@ -248,10 +254,19 @@ export function EfficiencyView({
             </div>
           </div>
 
-          <div className="space-y-2.5 border-t border-[#27272a] pt-4">
+          <div className="space-y-3 border-t border-[#27272a] pt-4">
             <div className="flex items-start justify-between gap-4">
               <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#fafafa]">Standard Embed (VPN / Sign-In)</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#fafafa]">VPN &amp; YouTube Sign-In</p>
+                  <span className="rounded border border-[#27272a] bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-[#a1a1aa]">
+                    {settings.youtubeSignedIn && settings.useStandardEmbed
+                      ? 'Signed-in ready'
+                      : settings.useStandardEmbed
+                        ? 'Standard embed'
+                        : 'Guest no-cookie'}
+                  </span>
+                </div>
                 <p className="text-xs leading-relaxed text-[#a1a1aa]">
                   Uses <span className="font-mono text-[#d4d4d8]">youtube.com</span> instead of no-cookie so your signed-in YouTube session helps bypass VPN bot checks.
                 </p>
@@ -270,17 +285,26 @@ export function EfficiencyView({
                 {settings.useStandardEmbed ? 'On' : 'Off'}
               </button>
             </div>
-            <p className="text-[11px] leading-relaxed text-[#71717a]">
-              On the web, sign in directly on{' '}
-              <a
-                href="https://accounts.google.com/ServiceLogin?service=youtube"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#a1a1aa] underline underline-offset-2 hover:text-[#fafafa]"
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenSignInModal}
+                className="inline-flex min-h-[38px] items-center justify-center rounded-lg bg-[#ef4444] px-3.5 text-xs font-semibold text-[#fafafa] transition-colors hover:bg-[#dc2626] whitespace-nowrap shrink-0"
               >
-                YouTube / Google
-              </a>
-              . In the standalone Android APK, you also get an optional in-app Sign-In &amp; Clear Cookies session control.
+                {settings.youtubeSignedIn ? 'Manage YouTube Sign-In' : 'Sign In to YouTube'}
+              </button>
+              {(settings.youtubeSignedIn || settings.useStandardEmbed) && (
+                <button
+                  type="button"
+                  onClick={onSwitchGuestMode}
+                  className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                >
+                  Use Guest Mode
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] leading-relaxed text-[#71717a]">
+              TubeLite never sees or stores passwords; your Google session stays inside your browser.
             </p>
           </div>
         </div>
@@ -410,7 +434,7 @@ export function EfficiencyView({
                 <td className="py-3 pr-4 font-medium text-[#fafafa]">Backgrounded RAM</td>
                 <td className="py-3 pr-4 font-mono tabular-nums">~300–500 MB</td>
                 <td className="py-3 pr-4 font-mono tabular-nums text-[#fafafa]">~70–130 MB</td>
-                <td className="py-3 text-[#a1a1aa]">Auto-unload drops iframe</td>
+                <td className="py-3 text-[#a1a1aa]">Auto-unload drops iframe (when background is Off)</td>
               </tr>
               <tr>
                 <td className="py-3 pr-4 font-medium text-[#fafafa]">Browsing data (10 min)</td>

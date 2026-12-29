@@ -1,7 +1,7 @@
 import {Bookmark, BookmarkCheck, ListPlus, Play, Trash2} from 'lucide-react';
 import {useState} from 'react';
 import type {ThumbnailMode, VideoItem} from '../types';
-import {formatRelativeTime, getThumbnailForMode} from '../utils/youtube';
+import {formatRelativeTime, formatSeconds, getThumbnailForMode} from '../utils/youtube';
 
 interface VideoCardProps {
   video: VideoItem;
@@ -34,6 +34,7 @@ export function VideoCard({
   const metaParts: string[] = [video.channel];
   if (video.duration) metaParts.push(video.duration);
   if (video.views) metaParts.push(video.views);
+  if ((video.resumeSeconds ?? 0) >= 10) metaParts.push(`Resume ${formatSeconds(video.resumeSeconds ?? 0)}`);
   if (showTimestamp && video.addedAt) metaParts.push(formatRelativeTime(video.addedAt));
 
   if (thumbnailMode === 'off' || compact) {
@@ -168,6 +169,16 @@ export function VideoCard({
                   ·
                 </span>
                 <span className="tabular-nums">{video.views}</span>
+              </>
+            )}
+            {(video.resumeSeconds ?? 0) >= 10 && (
+              <>
+                <span className="mx-1.5 text-[#52525b]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono tabular-nums text-[#ef4444]">
+                  Resume {formatSeconds(video.resumeSeconds ?? 0)}
+                </span>
               </>
             )}
             {showTimestamp && video.addedAt && (

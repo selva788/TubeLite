@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+const PLAYLIST_ID_RE = /^[a-zA-Z0-9_-]{10,64}$/;
 const FETCH_TIMEOUT_MS = 9000;
 
 interface CompactVideo {
@@ -157,6 +158,125 @@ async function searchViaCompactPage(query: string, limit: number): Promise<Compa
   return results;
 }
 
+function collectPlaylistRenderers(
+  node: unknown,
+  out: CompactVideo[],
+  seen: Set<string>,
+  limit: number
+): void {
+  if (!node || typeof node !== 'object' || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectPlaylistRenderers(item, out, seen, limit);
+      if (out.length >= limit) return;
+    }
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  const pvr = (record.playlistVideoRenderer ||
+    record.playlistPanelVideoRenderer ||
+    record.videoWithContextRenderer) as Record<string, unknown> | undefined;
+
+  if (pvr && typeof pvr === 'object') {
+    const id = typeof pvr.videoId === 'string' ? pvr.videoId : '';
+    if (id && YOUTUBE_ID_RE.test(id) && !seen.has(id)) {
+      const title = extractText(pvr.title || pvr.headline).trim();
+      const channel = extractText(pvr.shortBylineText || pvr.longBylineText || pvr.ownerText).trim();
+      const duration = extractText(pvr.lengthText).trim();
+      if (title) {
+        seen.add(id);
+        out.push({
+          id,
+          title,
+          channel: channel || 'YouTube',
+          duration,
+          views: '',
+          thumbnailUrl: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+        });
+      }
+    }
+    return;
+  }
+
+  const lvm = record.lockupViewModel as Record<string, unknown> | undefined;
+  if (lvm && typeof lvm === 'object') {
+    const id = typeof lvm.contentId === 'string' ? lvm.contentId : '';
+    if (id && YOUTUBE_ID_RE.test(id) && !seen.has(id)) {
+      const lockupMeta = (lvm.metadata as Record<string, unknown> | undefined)
+        ?.lockupMetadataViewModel as Record<string, unknown> | undefined;
+      const titleObj = lockupMeta?.title as {content?: string} | undefined;
+      const title = typeof titleObj?.content === 'string' ? titleObj.content.trim() : '';
+
+      const metaRows = (
+        (lockupMeta?.metadata as Record<string, unknown> | undefined)
+          ?.contentMetadataViewModel as Record<string, unknown> | undefined
+      )?.metadataRows as Array<{metadataParts?: Array<{text?: {content?: string}}>}> | undefined;
+
+      const channel = (metaRows?.[0]?.metadataParts?.[0]?.text?.content || '').trim();
+      const viewsRaw = (metaRows?.[1]?.metadataParts?.[0]?.text?.content || '').trim();
+      const overlays = (
+        (lvm.contentImage as Record<string, unknown> | undefined)
+          ?.thumbnailViewModel as Record<string, unknown> | undefined
+      )?.overlays as Array<{
+        thumbnailBottomOverlayViewModel?: {
+          badges?: Array<{thumbnailBadgeViewModel?: {text?: string}}>;
+        };
+      }> | undefined;
+      const duration =
+        (overlays?.[0]?.thumbnailBottomOverlayViewModel?.badges?.[0]?.thumbnailBadgeViewModel?.text || '').trim();
+
+      if (title) {
+        seen.add(id);
+        out.push({
+          id,
+          title,
+          channel: channel || 'YouTube',
+          duration,
+          views: viewsRaw,
+          thumbnailUrl: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+        });
+      }
+    }
+    return;
+  }
+
+  for (const val of Object.values(record)) {
+    if (val && typeof val === 'object') {
+      collectPlaylistRenderers(val, out, seen, limit);
+      if (out.length >= limit) return;
+    }
+  }
+}
+
+async function fetchPlaylistViaCompactPage(
+  listId: string,
+  limit: number
+): Promise<{title: string; items: CompactVideo[]}> {
+  const url = `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
+  const res = await fetchWithTimeout(url, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Cookie: 'CONSENT=YES+1',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Upstream playlist returned ${res.status}`);
+  }
+  const html = await res.text();
+  const data = extractInitialDataJson(html) as Record<string, unknown> | null;
+  if (!data) {
+    throw new Error('Could not parse YouTube playlist');
+  }
+  const meta = data.metadata as {playlistMetadataRenderer?: {title?: string}} | undefined;
+  const title = (meta?.playlistMetadataRenderer?.title || '').trim() || 'Imported Playlist';
+  const items: CompactVideo[] = [];
+  collectPlaylistRenderers(data, items, new Set<string>(), limit);
+  return {title, items};
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({limit: '64kb'}));
@@ -218,6 +338,29 @@ app.get('/api/search', async (req: Request, res: Response) => {
   } catch {
     res.status(502).json({
       error: 'Search is temporarily unavailable. You can still paste any YouTube link or ID directly.',
+    });
+  }
+});
+
+app.get('/api/playlist', async (req: Request, res: Response) => {
+  const listId = typeof req.query.list === 'string' ? req.query.list.trim() : '';
+  const limit = sanitizeLimit(req.query.limit ?? 30);
+  if (!PLAYLIST_ID_RE.test(listId)) {
+    res.status(400).json({error: 'Invalid YouTube playlist ID.'});
+    return;
+  }
+
+  try {
+    const payload = await fetchPlaylistViaCompactPage(listId, limit);
+    if (payload.items.length === 0) {
+      res.status(404).json({error: 'Playlist appears empty or private.'});
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(payload);
+  } catch {
+    res.status(502).json({
+      error: 'Could not load playlist. Make sure it is public or unlisted.',
     });
   }
 });

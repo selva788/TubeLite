@@ -91,18 +91,18 @@ export function StandaloneApkPanel() {
             </tr>
             <tr>
               <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Background audio bar</td>
-              <td className="py-2.5 pr-4 text-[#a1a1aa]">None (unloads on nav)</td>
-              <td className="py-2.5 text-[#fafafa]">Persistent Audio-Only Mini-Bar + Sleep Timer</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">In-app Audio Mini-Bar + Sleep Timer</td>
+              <td className="py-2.5 text-[#fafafa]">Native Audio Mini-Bar + Sleep Timer</td>
             </tr>
             <tr>
               <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Playlists &amp; resume</td>
-              <td className="py-2.5 pr-4 text-[#a1a1aa]">Single video only</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">Playlist URL import, Queue Next &amp; Resume</td>
               <td className="py-2.5 text-[#fafafa]">Playlist URL import, Queue Next &amp; Resume</td>
             </tr>
             <tr>
               <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Rotation &amp; VPN</td>
-              <td className="py-2.5 pr-4 text-[#a1a1aa]">Manual embed toggle</td>
-              <td className="py-2.5 text-[#fafafa]">In-app Rotate + one-tap VPN / Sign-In</td>
+              <td className="py-2.5 pr-4 text-[#a1a1aa]">In-app Rotate + VPN / Browser Sign-In</td>
+              <td className="py-2.5 text-[#fafafa]">In-app Rotate + In-WebView Sign-In</td>
             </tr>
             <tr>
               <td className="py-2.5 pr-4 font-medium text-[#fafafa]">Video playback engine</td>

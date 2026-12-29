@@ -1736,7 +1736,7 @@ class MainActivity : AppCompatActivity() {
               <body>
                 <iframe
                   id="tl-yt"
-                  src="https://$embedHost/embed/$videoId?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1$startParam$vqParam"
+                  src="https://$embedHost/embed/$videoId?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1&origin=https://$embedHost$startParam$vqParam"
                   allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
                   allowfullscreen
                 ></iframe>
@@ -1749,7 +1749,7 @@ class MainActivity : AppCompatActivity() {
                     var appliedOnce = false;
                     window.tlSend = function(cmd, args){
                       if(!f || !f.contentWindow) return;
-                      f.contentWindow.postMessage(JSON.stringify({event:'command',func:cmd,args:args || []}),'*');
+                      f.contentWindow.postMessage(JSON.stringify({event:'command',func:cmd,args:args || [],id:'tl-yt',channel:'widget'}),'*');
                     };
                     window.tlSetLoop = function(enabled){
                       loopOn = !!enabled;
@@ -1757,13 +1757,13 @@ class MainActivity : AppCompatActivity() {
                     window.tlApplyQuality = function(){
                       if(!f || !f.contentWindow) return;
                       if(audioOnlyOn){
-                        window.tlSend('setPlaybackQualityRange', ['tiny', 'small']);
+                        window.tlSend('setPlaybackQualityRange', ['tiny', 'tiny']);
                         window.tlSend('setPlaybackQuality', ['tiny']);
                       } else if(preferredQ === 'auto'){
                         window.tlSend('setPlaybackQualityRange', ['small', 'highres']);
+                        window.tlSend('setPlaybackQuality', ['default']);
                       } else {
-                        // Allow smooth ABR step-down on slow networks instead of stalling/buffering forever.
-                        window.tlSend('setPlaybackQualityRange', ['small', preferredQ]);
+                        window.tlSend('setPlaybackQualityRange', [preferredQ, preferredQ]);
                         window.tlSend('setPlaybackQuality', [preferredQ]);
                       }
                     };
@@ -1778,16 +1778,16 @@ class MainActivity : AppCompatActivity() {
                     var handshakeTries = 0;
                     var connected = false;
                     function sendListening(){
-                      if(!f || !f.contentWindow || connected || handshakeTries >= 6) return;
+                      if(!f || !f.contentWindow || connected || handshakeTries >= 10) return;
                       handshakeTries++;
-                      f.contentWindow.postMessage(JSON.stringify({event:'listening',id:'tl-yt'}),'*');
+                      f.contentWindow.postMessage(JSON.stringify({event:'listening',id:'tl-yt',channel:'widget'}),'*');
                     }
                     f.addEventListener('load', function(){
                       sendListening();
                       var timer = setInterval(function(){
-                        if(connected || handshakeTries >= 6){ clearInterval(timer); return; }
+                        if(connected || handshakeTries >= 10){ clearInterval(timer); return; }
                         sendListening();
-                      }, 1000);
+                      }, 500);
                     });
                     window.addEventListener('message', function(e){
                       try {
@@ -1798,17 +1798,17 @@ class MainActivity : AppCompatActivity() {
                           window.TubeLiteBridge.onPlayerError(typeof data.info === 'number' ? data.info : -1);
                           return;
                         }
-                        if(data.event === 'onReady' && preferredQ !== 'auto'){
-                          window.tlSetQuality(preferredQ);
+                        if(data.event === 'onReady' || data.event === 'initialDelivery'){
+                          window.tlApplyQuality();
                         }
                         if(!data.info) return;
                         if(typeof data.info.currentTime === 'number' && window.TubeLiteBridge){
                           window.TubeLiteBridge.onTimeUpdate(Math.floor(data.info.currentTime));
                         }
                         if(typeof data.info.playerState === 'number'){
-                          if(data.info.playerState === 1 && !appliedOnce && preferredQ !== 'auto'){
+                          if(data.info.playerState === 1 && !appliedOnce){
                             appliedOnce = true;
-                            setTimeout(function(){ window.tlSetQuality(preferredQ); }, 400);
+                            setTimeout(function(){ window.tlApplyQuality(); }, 350);
                           }
                           if(data.info.playerState === 0 && loopOn){
                             window.tlSend('seekTo', [0, true]);

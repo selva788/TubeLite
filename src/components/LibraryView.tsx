@@ -1,6 +1,20 @@
-import {Download, FolderPlus, Search, Trash2, Upload, X} from 'lucide-react';
+import {
+  Check,
+  ClipboardPaste,
+  Download,
+  ListPlus,
+  ListVideo,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import {useMemo, useRef, useState, type ChangeEvent} from 'react';
 import type {Collection, EfficiencySettings, VideoItem} from '../types';
+import {parseYouTubePlaylistId, parseYouTubeVideoId} from '../utils/youtube';
 import {VideoCard} from './VideoCard';
 
 interface LibraryViewProps {
@@ -16,7 +30,19 @@ interface LibraryViewProps {
   onClearSaved: () => void;
   onRemoveHistoryItem: (id: string) => void;
   onClearHistory: () => void;
-  onCreateCollection: (name: string) => void;
+  onCreateCollection: (name: string) => string;
+  onRenameCollection: (id: string, name: string) => void;
+  onImportYouTubePlaylist: (
+    playlistId: string,
+    customName?: string
+  ) => Promise<{ok: boolean; collectionId?: string; count?: number; title?: string; error?: string}>;
+  onAddToCollection: (collectionId: string, video: VideoItem) => void;
+  onAddVideoUrlToCollection: (
+    collectionId: string,
+    videoId: string
+  ) => Promise<{ok: boolean; error?: string}>;
+  onPlayCollection: (videos: VideoItem[]) => void;
+  onQueueCollection: (videos: VideoItem[]) => void;
   onDeleteCollection: (id: string) => void;
   onClearCollection: (id: string) => void;
   onRemoveFromCollection: (collectionId: string, videoId: string) => void;
@@ -40,6 +66,12 @@ export function LibraryView({
   onRemoveHistoryItem,
   onClearHistory,
   onCreateCollection,
+  onRenameCollection,
+  onImportYouTubePlaylist,
+  onAddToCollection,
+  onAddVideoUrlToCollection,
+  onPlayCollection,
+  onQueueCollection,
   onDeleteCollection,
   onClearCollection,
   onRemoveFromCollection,
@@ -49,7 +81,17 @@ export function LibraryView({
   const [tab, setTab] = useState<LibraryTab>('saved');
   const [filter, setFilter] = useState('');
   const [newCollectionName, setNewCollectionName] = useState('');
+  const [importUrl, setImportUrl] = useState('');
+  const [importCustomName, setImportCustomName] = useState('');
+  const [isImportingPlaylist, setIsImportingPlaylist] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [addVideoUrl, setAddVideoUrl] = useState('');
+  const [addVideoError, setAddVideoError] = useState<string | null>(null);
+  const [isAddingVideoUrl, setIsAddingVideoUrl] = useState(false);
+  const [showLibraryPicker, setShowLibraryPicker] = useState(false);
   const [confirmClearSaved, setConfirmClearSaved] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearFolder, setConfirmClearFolder] = useState(false);
@@ -107,9 +149,93 @@ export function LibraryView({
   const handleAddCollection = () => {
     const clean = newCollectionName.trim();
     if (!clean) return;
-    onCreateCollection(clean);
+    const newId = onCreateCollection(clean);
     setNewCollectionName('');
+    setActiveCollectionId(newId);
+    setIsRenaming(false);
+    setConfirmClearFolder(false);
+    setShowLibraryPicker(false);
   };
+
+  const handlePasteImportUrl = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        setImportUrl(text.trim());
+        setImportError(null);
+      }
+    } catch {
+      // Clipboard access denied; user can paste directly.
+    }
+  };
+
+  const handleImportYouTube = async () => {
+    const trimmed = importUrl.trim();
+    if (!trimmed || isImportingPlaylist) return;
+    const playlistId = parseYouTubePlaylistId(trimmed);
+    if (!playlistId) {
+      setImportError('Paste a valid YouTube playlist URL (with ?list=...) or playlist ID.');
+      return;
+    }
+    setIsImportingPlaylist(true);
+    setImportError(null);
+    const result = await onImportYouTubePlaylist(playlistId, importCustomName.trim() || undefined);
+    setIsImportingPlaylist(false);
+    if (result.ok) {
+      setImportUrl('');
+      setImportCustomName('');
+      if (result.collectionId) {
+        setActiveCollectionId(result.collectionId);
+      }
+      setIsRenaming(false);
+      setConfirmClearFolder(false);
+      setShowLibraryPicker(false);
+    } else {
+      setImportError(result.error || 'Could not import playlist. Make sure it is public or unlisted.');
+    }
+  };
+
+  const handleCommitRename = () => {
+    if (!selectedCollection) return;
+    const clean = renameValue.trim();
+    if (!clean) return;
+    onRenameCollection(selectedCollection.id, clean);
+    setIsRenaming(false);
+  };
+
+  const handleAddVideoByUrl = async () => {
+    if (!selectedCollection || isAddingVideoUrl) return;
+    const trimmed = addVideoUrl.trim();
+    if (!trimmed) return;
+    const videoId = parseYouTubeVideoId(trimmed);
+    if (!videoId) {
+      setAddVideoError('Enter a valid YouTube video URL or 11-character ID.');
+      return;
+    }
+    setIsAddingVideoUrl(true);
+    setAddVideoError(null);
+    const res = await onAddVideoUrlToCollection(selectedCollection.id, videoId);
+    setIsAddingVideoUrl(false);
+    if (res.ok) {
+      setAddVideoUrl('');
+    } else {
+      setAddVideoError(res.error || 'Could not add video.');
+    }
+  };
+
+  const availableLibraryVideos = useMemo(() => {
+    if (!selectedCollection) return [];
+    const existing = new Set(selectedCollection.videoIds);
+    const seen = new Set<string>();
+    const out: VideoItem[] = [];
+    for (const v of [...saved, ...history]) {
+      if (!existing.has(v.id) && !seen.has(v.id)) {
+        seen.add(v.id);
+        out.push(v);
+      }
+    }
+    return out;
+  }, [selectedCollection, saved, history]);
 
   return (
     <div className="space-y-6">
@@ -154,7 +280,7 @@ export function LibraryView({
             [
               {id: 'saved', label: `Saved (${saved.length})`},
               {id: 'history', label: `History (${history.length})`},
-              {id: 'collections', label: `Folders (${collections.length})`},
+              {id: 'collections', label: `Playlists (${collections.length})`},
             ] as const
           ).map((item) => (
             <button
@@ -343,31 +469,99 @@ export function LibraryView({
 
       {tab === 'collections' && (
         <div className="space-y-5">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <input
-              type="text"
-              value={newCollectionName}
-              onChange={(e) => setNewCollectionName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleAddCollection()}
-              placeholder="Create folder (e.g. Study, Music, Tutorials)"
-              className="min-h-[44px] flex-1 rounded-xl border border-[#27272a] bg-[#121215] px-3.5 text-sm text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={handleAddCollection}
-              disabled={!newCollectionName.trim()}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[#ef4444] px-4 text-sm font-semibold text-[#fafafa] disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <FolderPlus className="h-4 w-4" aria-hidden="true" />
-              <span>Add Folder</span>
-            </button>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Create Local Playlist */}
+            <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-4">
+              <div className="space-y-0.5">
+                <h2 className="text-sm font-semibold text-[#fafafa]">Create Playlist</h2>
+                <p className="text-xs text-[#a1a1aa]">
+                  Build a custom offline playlist and add videos anytime.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  type="text"
+                  value={newCollectionName}
+                  onChange={(e) => setNewCollectionName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAddCollection()}
+                  placeholder="Playlist name (e.g. Study, Chill Music)"
+                  className="min-h-[42px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3.5 text-xs text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCollection}
+                  disabled={!newCollectionName.trim()}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-[#ef4444] px-4 text-xs font-semibold text-[#fafafa] transition-colors hover:bg-[#dc2626] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Create</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Import from YouTube */}
+            <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-4">
+              <div className="space-y-0.5">
+                <h2 className="text-sm font-semibold text-[#fafafa]">Import from YouTube</h2>
+                <p className="text-xs text-[#a1a1aa]">
+                  Paste any public or unlisted YouTube playlist URL or ID.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={importUrl}
+                    onChange={(e) => {
+                      setImportUrl(e.target.value);
+                      if (importError) setImportError(null);
+                    }}
+                    onKeyDown={(e) => e.key === 'Enter' && void handleImportYouTube()}
+                    placeholder="https://youtube.com/playlist?list=PL..."
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="min-h-[42px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3.5 text-xs text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePasteImportUrl}
+                    title="Paste playlist link"
+                    aria-label="Paste playlist link"
+                    className="inline-flex min-h-[42px] min-w-[42px] items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#d4d4d8] transition-colors hover:border-[#3f3f46] hover:text-[#fafafa] shrink-0"
+                  >
+                    <ClipboardPaste className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    type="text"
+                    value={importCustomName}
+                    onChange={(e) => setImportCustomName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && void handleImportYouTube()}
+                    placeholder="Optional custom name"
+                    className="min-h-[40px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3.5 text-xs text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleImportYouTube()}
+                    disabled={!importUrl.trim() || isImportingPlaylist}
+                    className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#ef4444] px-4 text-xs font-semibold text-[#fafafa] transition-colors hover:bg-[#dc2626] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <ListVideo className="h-4 w-4" aria-hidden="true" />
+                    <span>{isImportingPlaylist ? 'Importing…' : 'Import Playlist'}</span>
+                  </button>
+                </div>
+                {importError && <p className="text-xs text-[#fca5a5]">{importError}</p>}
+              </div>
+            </div>
           </div>
 
           {collections.length === 0 ? (
             <div className="rounded-xl border border-[#27272a] bg-[#121215] px-5 py-12 text-center">
-              <p className="text-sm font-semibold text-[#fafafa]">No local folders yet</p>
+              <p className="text-sm font-semibold text-[#fafafa]">No playlists yet</p>
               <p className="mt-1 text-xs text-[#a1a1aa]">
-                Group videos into simple folders without logging in or creating playlists online.
+                Create a new playlist or import a public YouTube playlist above.
               </p>
             </div>
           ) : (
@@ -382,6 +576,9 @@ export function LibraryView({
                       onClick={() => {
                         setActiveCollectionId(col.id);
                         setConfirmClearFolder(false);
+                        setIsRenaming(false);
+                        setAddVideoError(null);
+                        setShowLibraryPicker(false);
                       }}
                       className={`min-h-[40px] rounded-lg border px-3.5 text-xs font-semibold tabular-nums transition-colors whitespace-nowrap shrink-0 ${
                         isActive
@@ -396,14 +593,89 @@ export function LibraryView({
               </div>
 
               {selectedCollection && (
-                <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272a] pb-3">
-                    <h2 className="text-sm font-semibold text-[#fafafa]">{selectedCollection.name}</h2>
+                <div className="space-y-4 rounded-xl border border-[#27272a] bg-[#121215] p-4">
+                  <div className="flex flex-col gap-3 border-b border-[#27272a] pb-3 sm:flex-row sm:items-center sm:justify-between">
+                    {isRenaming ? (
+                      <div className="flex flex-1 items-center gap-2">
+                        <input
+                          type="text"
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleCommitRename();
+                            if (e.key === 'Escape') setIsRenaming(false);
+                          }}
+                          autoFocus
+                          className="min-h-[36px] flex-1 rounded-lg border border-[#ef4444] bg-[#09090b] px-3 text-xs text-[#fafafa] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleCommitRename}
+                          disabled={!renameValue.trim()}
+                          aria-label="Save playlist name"
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#ef4444] px-3 text-xs font-semibold text-[#fafafa] disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Save</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsRenaming(false)}
+                          className="min-h-[36px] rounded-lg border border-[#27272a] px-2.5 text-xs text-[#a1a1aa] hover:text-[#fafafa] whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex min-w-0 items-center gap-2">
+                        <h2 className="truncate text-sm font-semibold text-[#fafafa]">
+                          {selectedCollection.name}
+                        </h2>
+                        <span className="font-mono text-xs tabular-nums text-[#71717a] shrink-0">
+                          {selectedCollection.videoIds.length}{' '}
+                          {selectedCollection.videoIds.length === 1 ? 'video' : 'videos'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenameValue(selectedCollection.name);
+                            setIsRenaming(true);
+                          }}
+                          aria-label="Rename playlist"
+                          title="Rename playlist"
+                          className="flex min-h-[30px] min-w-[30px] items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-[#18181b] hover:text-[#fafafa]"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2">
-                      {selectedCollection.videoIds.length > 0 && (
-                        confirmClearFolder ? (
+                      {collectionVideos.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onPlayCollection(collectionVideos)}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#ef4444] px-3 text-xs font-semibold text-[#fafafa] hover:bg-[#dc2626] whitespace-nowrap shrink-0"
+                          >
+                            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                            <span>Play All</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onQueueCollection(collectionVideos)}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-xs font-medium text-[#fafafa] hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                          >
+                            <ListPlus className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                            <span>Queue All</span>
+                          </button>
+                        </>
+                      )}
+
+                      {selectedCollection.videoIds.length > 0 &&
+                        (confirmClearFolder ? (
                           <>
-                            <span className="text-xs text-[#fca5a5]">Clear all videos in folder?</span>
+                            <span className="text-xs text-[#fca5a5]">Clear all videos?</span>
                             <button
                               type="button"
                               onClick={() => {
@@ -431,26 +703,98 @@ export function LibraryView({
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Clear videos</span>
                           </button>
-                        )
-                      )}
+                        ))}
                       <button
                         type="button"
                         onClick={() => {
                           onDeleteCollection(selectedCollection.id);
                           setActiveCollectionId(null);
                           setConfirmClearFolder(false);
+                          setIsRenaming(false);
+                          setShowLibraryPicker(false);
                         }}
                         className="inline-flex min-h-[34px] items-center gap-1.5 px-2 text-xs text-[#a1a1aa] hover:text-[#ef4444] whitespace-nowrap shrink-0"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Delete folder</span>
+                        <span>Delete</span>
                       </button>
                     </div>
                   </div>
 
+                  {/* Add Video Controls inside Playlist */}
+                  <div className="space-y-2.5 rounded-lg border border-[#27272a] bg-[#09090b] p-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        type="text"
+                        value={addVideoUrl}
+                        onChange={(e) => {
+                          setAddVideoUrl(e.target.value);
+                          if (addVideoError) setAddVideoError(null);
+                        }}
+                        onKeyDown={(e) => e.key === 'Enter' && void handleAddVideoByUrl()}
+                        placeholder="Add video by YouTube URL or 11-char ID..."
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="min-h-[38px] flex-1 rounded-lg border border-[#27272a] bg-[#121215] px-3 text-xs text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleAddVideoByUrl()}
+                          disabled={!addVideoUrl.trim() || isAddingVideoUrl}
+                          className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#18181b] border border-[#27272a] px-3.5 text-xs font-semibold text-[#fafafa] hover:border-[#3f3f46] disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{isAddingVideoUrl ? 'Adding…' : 'Add Video'}</span>
+                        </button>
+                        {availableLibraryVideos.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowLibraryPicker((s) => !s)}
+                            className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              showLibraryPicker
+                                ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                                : 'border-[#27272a] bg-[#121215] text-[#d4d4d8] hover:border-[#3f3f46]'
+                            }`}
+                          >
+                            <span>From Library ({availableLibraryVideos.length})</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {addVideoError && <p className="text-xs text-[#fca5a5]">{addVideoError}</p>}
+
+                    {showLibraryPicker && availableLibraryVideos.length > 0 && (
+                      <div className="max-h-56 divide-y divide-[#27272a] overflow-y-auto rounded-lg border border-[#27272a] bg-[#121215]">
+                        {availableLibraryVideos.slice(0, 30).map((item) => (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-3 px-3 py-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-medium text-[#fafafa]">
+                                {item.title}
+                              </p>
+                              <p className="truncate text-[11px] text-[#71717a]">{item.channel}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onAddToCollection(selectedCollection.id, item)}
+                              className="inline-flex min-h-[30px] items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-semibold text-[#fafafa] hover:border-[#ef4444] whitespace-nowrap shrink-0"
+                            >
+                              <Plus className="h-3 w-3" aria-hidden="true" />
+                              <span>Add</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {collectionVideos.length === 0 ? (
                     <p className="py-6 text-center text-xs text-[#71717a]">
-                      No videos in this folder yet. Open any video and tap Folder to add it here.
+                      No videos in this playlist yet. Add a YouTube link above, pick from Library, or tap Playlist on any video.
                     </p>
                   ) : (
                     <div className="divide-y divide-[#27272a]">

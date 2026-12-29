@@ -3,25 +3,31 @@ import {
   Bookmark,
   BookmarkCheck,
   Check,
+  Clock,
   Copy,
   ExternalLink,
   FolderPlus,
   Headphones,
   ListPlus,
+  LogIn,
+  Minimize2,
   Moon,
   Pause,
   Play,
+  PlayCircle,
   Power,
   Repeat,
   RotateCcw,
   RotateCw,
+  Shield,
+  SkipForward,
   Trash2,
   Volume1,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import {useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import type {Collection, EfficiencySettings, VideoItem, VideoQuality} from '../types';
 import {getFacadePosterUrl} from '../utils/youtube';
 import {VideoCard} from './VideoCard';
@@ -34,24 +40,52 @@ const QUALITY_OPTIONS: Array<{id: VideoQuality; label: string}> = [
   {id: 'small', label: '240p'},
 ];
 
+const QUALITY_LABELS: Record<string, string> = {
+  highres: '4K+',
+  hd2160: '2160p',
+  hd1440: '1440p',
+  hd1080: '1080p',
+  hd720: '720p',
+  large: '480p',
+  medium: '360p',
+  small: '240p',
+  tiny: '144p',
+  auto: 'Auto',
+  default: 'Auto',
+};
+
 interface WatchViewProps {
   video: VideoItem;
   isIframeMounted: boolean;
+  isMinimized?: boolean;
   settings: EfficiencySettings;
   isSaved: boolean;
   savedIds: Set<string>;
   queue: VideoItem[];
   collections: Collection[];
+  sleepLabel: string;
+  sleepEndOfVideo: boolean;
   onBack: () => void;
+  onMinimizeToAudioBar: () => void;
   onMountPlayer: () => void;
   onUnloadPlayer: () => void;
   onPlayVideo: (video: VideoItem) => void;
+  onPlayNextInQueue: () => void;
   onToggleSave: (video: VideoItem) => void;
   onToggleQueue: (video: VideoItem) => void;
   onClearQueue: () => void;
   onAddToCollection: (collectionId: string, video: VideoItem) => void;
   onCreateCollectionWithVideo: (name: string, video: VideoItem) => void;
   onUpdateSettings: (patch: Partial<EfficiencySettings>) => void;
+  onOpenSignInModal: () => void;
+  onSetSleepMinutes: (minutes: number | null) => void;
+  onSetSleepEndOfVideo: () => void;
+  onSleepEndOfVideoTriggered: () => void;
+  onSaveResumePosition: (videoId: string, seconds: number, force?: boolean) => void;
+  onStartOverFromZero: (videoId: string) => void;
+  onPlaybackProgress?: (seconds: number, isPlaying: boolean) => void;
+  onRegisterMiniPlayToggle?: (fn: (() => void) | null) => void;
+  onAudioOnlyChange?: (enabled: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -62,32 +96,57 @@ interface WakeLockSentinelLike {
 export function WatchView({
   video,
   isIframeMounted,
+  isMinimized = false,
   settings,
   isSaved,
   savedIds,
   queue,
   collections,
+  sleepLabel,
+  sleepEndOfVideo,
   onBack,
+  onMinimizeToAudioBar,
   onMountPlayer,
   onUnloadPlayer,
   onPlayVideo,
+  onPlayNextInQueue,
   onToggleSave,
   onToggleQueue,
   onClearQueue,
   onAddToCollection,
   onCreateCollectionWithVideo,
   onUpdateSettings,
+  onOpenSignInModal,
+  onSetSleepMinutes,
+  onSetSleepEndOfVideo,
+  onSleepEndOfVideoTriggered,
+  onSaveResumePosition,
+  onStartOverFromZero,
+  onPlaybackProgress,
+  onRegisterMiniPlayToggle,
+  onAudioOnlyChange,
   onNotify,
 }: WatchViewProps) {
+  const resumeSec = Math.max(0, Math.floor(video.resumeSeconds ?? 0));
   const [posterFailed, setPosterFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isDimmed, setIsDimmed] = useState(false);
   const [audioOnly, setAudioOnly] = useState(false);
   const [isPlaying, setIsPlaying] = useState(true);
-  const [currentSeconds, setCurrentSeconds] = useState(0);
+  const [currentSeconds, setCurrentSeconds] = useState(resumeSec);
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [showCollections, setShowCollections] = useState(false);
+  const [showSleepModal, setShowSleepModal] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [actualQuality, setActualQuality] = useState<string | null>(null);
+  const [availableQualities, setAvailableQualities] = useState<string[]>([]);
+  const [qualityMismatchNote, setQualityMismatchNote] = useState<string | null>(null);
+  const [sessionEmbedQuality, setSessionEmbedQuality] = useState<VideoQuality>(
+    settings.preferredQuality
+  );
+  const [sessionStartSeconds, setSessionStartSeconds] = useState<number>(
+    resumeSec >= 10 ? resumeSec : 0
+  );
   // In-app rotation independent of phone auto-rotate setting.
   const [rotationMode, setRotationMode] = useState<'none' | 'landscape' | 'reverse'>('none');
   const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
@@ -95,6 +154,25 @@ export function WatchView({
   );
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const connectedRef = useRef(false);
+  const appliedOnceRef = useRef(false);
+  const preferredQualityRef = useRef<VideoQuality>(settings.preferredQuality);
+  const audioOnlyRef = useRef<boolean>(audioOnly);
+  const loopEnabledRef = useRef<boolean>(loopEnabled);
+  const sleepEndOfVideoRef = useRef<boolean>(sleepEndOfVideo);
+  const queueLengthRef = useRef<number>(queue.length);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const currentTimeRef = useRef<number>(resumeSec);
+  const actualQualityRef = useRef<string | null>(null);
+  const availableQualitiesRef = useRef<string[]>([]);
+  const qualityRetryTimerRef = useRef<number | null>(null);
+  const qualityCheckTimerRef = useRef<number | null>(null);
+  const videoIdRef = useRef<string>(video.id);
+  const onSaveResumeRef = useRef(onSaveResumePosition);
+  const onPlayNextRef = useRef(onPlayNextInQueue);
+  const onSleepEndOfVideoTriggeredRef = useRef(onSleepEndOfVideoTriggered);
+  const onPlaybackProgressRef = useRef(onPlaybackProgress);
+
   const currentVolume =
     typeof settings.volume === 'number' && Number.isFinite(settings.volume)
       ? Math.max(0, Math.min(100, Math.round(settings.volume)))
@@ -106,82 +184,246 @@ export function WatchView({
     lastNonZeroVolumeRef.current = currentVolume;
   }
 
+  useEffect(() => {
+    preferredQualityRef.current = settings.preferredQuality;
+  }, [settings.preferredQuality]);
+
+  useEffect(() => {
+    audioOnlyRef.current = audioOnly;
+    onAudioOnlyChange?.(audioOnly);
+  }, [audioOnly, onAudioOnlyChange]);
+
+  useEffect(() => {
+    loopEnabledRef.current = loopEnabled;
+  }, [loopEnabled]);
+
+  useEffect(() => {
+    sleepEndOfVideoRef.current = sleepEndOfVideo;
+  }, [sleepEndOfVideo]);
+
+  useEffect(() => {
+    queueLengthRef.current = queue.length;
+  }, [queue.length]);
+
+  useEffect(() => {
+    videoIdRef.current = video.id;
+    onSaveResumeRef.current = onSaveResumePosition;
+    onPlayNextRef.current = onPlayNextInQueue;
+    onSleepEndOfVideoTriggeredRef.current = onSleepEndOfVideoTriggered;
+    onPlaybackProgressRef.current = onPlaybackProgress;
+  });
+
+  useEffect(() => {
+    if (!isIframeMounted) {
+      setSessionEmbedQuality(settings.preferredQuality);
+      setSessionStartSeconds(resumeSec >= 10 ? resumeSec : 0);
+    }
+  }, [isIframeMounted, settings.preferredQuality, video.id, resumeSec]);
+
+  const clearQualityTimers = useCallback(() => {
+    if (qualityRetryTimerRef.current) {
+      window.clearTimeout(qualityRetryTimerRef.current);
+      qualityRetryTimerRef.current = null;
+    }
+    if (qualityCheckTimerRef.current) {
+      window.clearTimeout(qualityCheckTimerRef.current);
+      qualityCheckTimerRef.current = null;
+    }
+  }, []);
+
   const queuedIds = new Set(queue.map((q) => q.id));
   const isCurrentQueued = queuedIds.has(video.id);
   const posterUrl = getFacadePosterUrl(video.id, settings.thumbnailMode);
 
+  const sendCommand = useCallback((func: string, args: unknown[] = []) => {
+    iframeRef.current?.contentWindow?.postMessage(
+      JSON.stringify({event: 'command', func, args, id: 'tl-web-yt', channel: 'widget'}),
+      '*'
+    );
+  }, []);
+
+  const sendListeningHandshake = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      JSON.stringify({event: 'listening', id: 'tl-web-yt', channel: 'widget'}),
+      '*'
+    );
+  }, []);
+
+  const applyQualityToPlayer = useCallback(
+    (quality: VideoQuality, isAudioOnly: boolean) => {
+      if (isAudioOnly) {
+        sendCommand('setPlaybackQualityRange', ['tiny', 'tiny']);
+        sendCommand('setPlaybackQuality', ['tiny']);
+        return;
+      }
+      if (quality === 'auto') {
+        sendCommand('setPlaybackQualityRange', ['small', 'highres']);
+        sendCommand('setPlaybackQuality', ['default']);
+      } else {
+        sendCommand('setPlaybackQualityRange', [quality, quality]);
+        sendCommand('setPlaybackQuality', [quality]);
+      }
+    },
+    [sendCommand]
+  );
+
   useEffect(() => {
+    const startSec = Math.max(0, Math.floor(video.resumeSeconds ?? 0));
     setPosterFailed(false);
     setShowCollections(false);
+    setShowSleepModal(false);
     setIsDimmed(false);
     setRotationMode('none');
-    setCurrentSeconds(0);
+    setCurrentSeconds(startSec);
+    currentTimeRef.current = startSec;
     setIsPlaying(true);
-  }, [video.id]);
+    isPlayingRef.current = true;
+    setActualQuality(null);
+    actualQualityRef.current = null;
+    setAvailableQualities([]);
+    availableQualitiesRef.current = [];
+    setQualityMismatchNote(null);
+    connectedRef.current = false;
+    appliedOnceRef.current = false;
+    clearQualityTimers();
+  }, [video.id, clearQualityTimers]);
 
   useEffect(() => {
     if (!isIframeMounted) {
+      const startSec = Math.max(0, Math.floor(video.resumeSeconds ?? 0));
       setRotationMode('none');
-      setCurrentSeconds(0);
+      setShowSleepModal(false);
+      setCurrentSeconds(startSec);
+      currentTimeRef.current = startSec;
       setIsPlaying(true);
+      isPlayingRef.current = true;
+      setActualQuality(null);
+      actualQualityRef.current = null;
+      setAvailableQualities([]);
+      availableQualitiesRef.current = [];
+      setQualityMismatchNote(null);
+      connectedRef.current = false;
+      appliedOnceRef.current = false;
+      clearQualityTimers();
     }
-  }, [isIframeMounted]);
+  }, [isIframeMounted, video.resumeSeconds, clearQualityTimers]);
 
-  // Listen to YouTube IFrame API events for Audio-Only controls and zero-reload looping.
+  useEffect(() => {
+    return () => clearQualityTimers();
+  }, [clearQualityTimers]);
+
+  // Listen to YouTube IFrame API events for quality control, resume saving, Audio-Only controls, and zero-reload looping.
   useEffect(() => {
     if (!isIframeMounted) return;
-    let connected = false;
+    connectedRef.current = false;
+    appliedOnceRef.current = false;
     let tries = 0;
+    let initialPlayTimer: number | null = null;
+    sendListeningHandshake();
     const ping = window.setInterval(() => {
-      if (connected || tries >= 6) {
+      if (connectedRef.current || tries >= 12) {
         window.clearInterval(ping);
         return;
       }
       tries += 1;
-      iframeRef.current?.contentWindow?.postMessage(
-        JSON.stringify({event: 'listening', id: 'tl-web-yt'}),
-        '*'
-      );
-    }, 1000);
+      sendListeningHandshake();
+    }, 500);
     const onMessage = (e: MessageEvent) => {
       if (e.source !== iframeRef.current?.contentWindow) return;
       try {
         const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-        if (data) connected = true;
-        if (data?.event === 'onReady') {
-          const cw = iframeRef.current?.contentWindow;
+        if (!data) return;
+        connectedRef.current = true;
+
+        if (data.event === 'onReady' || data.event === 'initialDelivery') {
           const v = volumeRef.current;
           if (v <= 0) {
-            cw?.postMessage(JSON.stringify({event: 'command', func: 'mute', args: []}), '*');
-            cw?.postMessage(JSON.stringify({event: 'command', func: 'setVolume', args: [0]}), '*');
+            sendCommand('mute');
+            sendCommand('setVolume', [0]);
           } else {
-            cw?.postMessage(JSON.stringify({event: 'command', func: 'unMute', args: []}), '*');
-            cw?.postMessage(JSON.stringify({event: 'command', func: 'setVolume', args: [v]}), '*');
+            sendCommand('unMute');
+            sendCommand('setVolume', [v]);
           }
-          if (audioOnly) {
-            cw?.postMessage(
-              JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['tiny', 'small']}),
-              '*'
-            );
-            cw?.postMessage(
-              JSON.stringify({event: 'command', func: 'setPlaybackQuality', args: ['tiny']}),
-              '*'
-            );
+          applyQualityToPlayer(preferredQualityRef.current, audioOnlyRef.current);
+        }
+
+        if (data.event === 'onPlaybackQualityChange' && typeof data.info === 'string') {
+          actualQualityRef.current = data.info;
+          setActualQuality(data.info);
+          if (data.info === preferredQualityRef.current || preferredQualityRef.current === 'auto') {
+            setQualityMismatchNote(null);
           }
         }
-        if (typeof data?.info?.currentTime === 'number') {
-          setCurrentSeconds(Math.floor(data.info.currentTime));
+
+        if (typeof data.info?.playbackQuality === 'string') {
+          actualQualityRef.current = data.info.playbackQuality;
+          setActualQuality(data.info.playbackQuality);
+          if (
+            data.info.playbackQuality === preferredQualityRef.current ||
+            preferredQualityRef.current === 'auto'
+          ) {
+            setQualityMismatchNote(null);
+          }
         }
-        if (typeof data?.info?.playerState === 'number') {
-          if (data.info.playerState === 1) setIsPlaying(true);
-          if (data.info.playerState === 2) setIsPlaying(false);
-          if (data.info.playerState === 0) {
+
+        if (Array.isArray(data.info?.availableQualityLevels)) {
+          const levels = data.info.availableQualityLevels.filter(
+            (lvl: unknown): lvl is string => typeof lvl === 'string'
+          );
+          availableQualitiesRef.current = levels;
+          setAvailableQualities(levels);
+        }
+
+        if (typeof data.info?.currentTime === 'number') {
+          currentTimeRef.current = data.info.currentTime;
+          const wholeSec = Math.floor(data.info.currentTime);
+          setCurrentSeconds(wholeSec);
+          onPlaybackProgressRef.current?.(wholeSec, isPlayingRef.current);
+          if (wholeSec >= 5 && isPlayingRef.current) {
+            onSaveResumeRef.current(videoIdRef.current, wholeSec, false);
+          }
+        }
+
+        if (typeof data.info?.playerState === 'number') {
+          if (data.info.playerState === 1) {
+            isPlayingRef.current = true;
+            setIsPlaying(true);
+            onPlaybackProgressRef.current?.(Math.floor(currentTimeRef.current), true);
+            if (!appliedOnceRef.current) {
+              appliedOnceRef.current = true;
+              initialPlayTimer = window.setTimeout(() => {
+                applyQualityToPlayer(preferredQualityRef.current, audioOnlyRef.current);
+              }, 350);
+            }
+          }
+          if (data.info.playerState === 2) {
+            isPlayingRef.current = false;
             setIsPlaying(false);
-            if (loopEnabled) {
-              const cw = iframeRef.current?.contentWindow;
-              cw?.postMessage(JSON.stringify({event: 'command', func: 'seekTo', args: [0, true]}), '*');
-              cw?.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
+            const wholeSec = Math.floor(currentTimeRef.current);
+            onPlaybackProgressRef.current?.(wholeSec, false);
+            if (wholeSec >= 5) {
+              onSaveResumeRef.current(videoIdRef.current, wholeSec, true);
+            }
+          }
+          if (data.info.playerState === 0) {
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            onPlaybackProgressRef.current?.(0, false);
+            onSaveResumeRef.current(videoIdRef.current, 0, true);
+            if (sleepEndOfVideoRef.current) {
+              onSleepEndOfVideoTriggeredRef.current();
+              return;
+            }
+            if (loopEnabledRef.current) {
+              sendCommand('seekTo', [0, true]);
+              sendCommand('playVideo');
+              isPlayingRef.current = true;
               setIsPlaying(true);
+              onPlaybackProgressRef.current?.(0, true);
+              return;
+            }
+            if (queueLengthRef.current > 0) {
+              onPlayNextRef.current();
             }
           }
         }
@@ -192,9 +434,10 @@ export function WatchView({
     window.addEventListener('message', onMessage);
     return () => {
       window.clearInterval(ping);
+      if (initialPlayTimer) window.clearTimeout(initialPlayTimer);
       window.removeEventListener('message', onMessage);
     };
-  }, [isIframeMounted, loopEnabled, audioOnly]);
+  }, [isIframeMounted, video.id, sendListeningHandshake, sendCommand, applyQualityToPlayer]);
 
   useEffect(() => {
     const updateViewport = () => {
@@ -301,35 +544,80 @@ export function WatchView({
   };
 
   const embedHost = settings.useStandardEmbed ? 'www.youtube.com' : 'www.youtube-nocookie.com';
-  const vqParam = settings.preferredQuality !== 'auto' ? `&vq=${settings.preferredQuality}` : '';
-  const embedUrl = `https://${embedHost}/embed/${video.id}?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1${vqParam}`;
+  const originParam =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : '';
+  const startParam = sessionStartSeconds >= 10 ? `&start=${sessionStartSeconds}` : '';
+  const vqParam = sessionEmbedQuality !== 'auto' ? `&vq=${sessionEmbedQuality}` : '';
+  const embedUrl = `https://${embedHost}/embed/${video.id}?autoplay=1&rel=0&modestbranding=1&playsinline=1&enablejsapi=1${originParam}${startParam}${vqParam}`;
 
   const handleSelectQuality = (quality: VideoQuality) => {
+    clearQualityTimers();
+    preferredQualityRef.current = quality;
     onUpdateSettings({preferredQuality: quality});
-    const cw = iframeRef.current?.contentWindow;
-    if (cw) {
-      if (quality === 'auto') {
-        cw.postMessage(
-          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['small', 'highres']}),
-          '*'
-        );
-      } else {
-        cw.postMessage(
-          JSON.stringify({event: 'command', func: 'setPlaybackQualityRange', args: ['small', quality]}),
-          '*'
-        );
-        cw.postMessage(
-          JSON.stringify({event: 'command', func: 'setPlaybackQuality', args: [quality]}),
-          '*'
-        );
-      }
-    }
+    setQualityMismatchNote(null);
+
     const label = QUALITY_OPTIONS.find((q) => q.id === quality)?.label ?? quality;
-    onNotify(
-      quality === 'auto'
-        ? 'Resolution set to Auto (full range up to 1080p).'
-        : `Requested ${label} (also selectable in player gear icon).`
-    );
+
+    if (!isIframeMounted) {
+      onNotify(
+        quality === 'auto'
+          ? 'Default resolution set to Auto.'
+          : `Default resolution set to ${label} (applies when player loads).`
+      );
+      return;
+    }
+
+    if (audioOnly) {
+      onNotify(`Saved ${label} for Video Mode (Audio Only stays at lowest quality).`);
+      return;
+    }
+
+    applyQualityToPlayer(quality, false);
+
+    if (quality === 'auto') {
+      onNotify('Resolution set to Auto (adaptive up to 1080p).');
+      return;
+    }
+
+    onNotify(`Switching player to ${label}…`);
+
+    qualityRetryTimerRef.current = window.setTimeout(() => {
+      qualityRetryTimerRef.current = null;
+      if (preferredQualityRef.current !== quality || audioOnlyRef.current) return;
+      if (actualQualityRef.current === quality) {
+        onNotify(`Player quality: ${label}.`);
+        return;
+      }
+
+      const resumeAt = Math.max(0, Math.floor(currentTimeRef.current));
+      const loadFunc = isPlayingRef.current ? 'loadVideoById' : 'cueVideoById';
+      sendCommand(loadFunc, [
+        {
+          videoId: video.id,
+          startSeconds: resumeAt,
+          suggestedQuality: quality,
+        },
+      ]);
+      applyQualityToPlayer(quality, false);
+
+      qualityCheckTimerRef.current = window.setTimeout(() => {
+        qualityCheckTimerRef.current = null;
+        if (preferredQualityRef.current !== quality || audioOnlyRef.current) return;
+        const reported = actualQualityRef.current;
+        if (reported && reported !== quality) {
+          const reportedLabel = QUALITY_LABELS[reported] ?? reported;
+          const levels = availableQualitiesRef.current;
+          const unsupported = levels.length > 0 && !levels.includes(quality);
+          setQualityMismatchNote(
+            unsupported
+              ? `${label} isn't offered for this video — player is at ${reportedLabel}.`
+              : `YouTube's embed kept ${reportedLabel}. Tap ⚙️ inside the player to lock ${label}.`
+          );
+        }
+      }, 1600);
+    }, 650);
   };
 
   const formatTime = (totalSec: number): string => {
@@ -342,48 +630,47 @@ export function WatchView({
       : `${m}:${String(s).padStart(2, '0')}`;
   };
 
-  const sendCommand = (func: string, args: unknown[] = []) => {
-    iframeRef.current?.contentWindow?.postMessage(
-      JSON.stringify({event: 'command', func, args}),
-      '*'
-    );
-  };
-
   const handleToggleAudioOnly = () => {
     const next = !audioOnly;
+    audioOnlyRef.current = next;
     setAudioOnly(next);
+    clearQualityTimers();
+    setQualityMismatchNote(null);
     if (next) {
       setRotationMode('none');
-      sendCommand('setPlaybackQualityRange', ['tiny', 'small']);
-      sendCommand('setPlaybackQuality', ['tiny']);
+      applyQualityToPlayer(preferredQualityRef.current, true);
       onNotify('Audio Only on — video hidden & lowest quality stream.');
     } else {
-      const q = settings.preferredQuality;
-      if (q === 'auto') {
-        sendCommand('setPlaybackQualityRange', ['small', 'highres']);
-      } else {
-        sendCommand('setPlaybackQualityRange', ['small', q]);
-        sendCommand('setPlaybackQuality', [q]);
-      }
+      applyQualityToPlayer(preferredQualityRef.current, false);
       onNotify('Switched back to video mode.');
     }
   };
 
   const handleSeekBy = (delta: number) => {
-    const target = Math.max(0, currentSeconds + delta);
+    const target = Math.max(0, Math.floor(currentTimeRef.current) + delta);
+    currentTimeRef.current = target;
     setCurrentSeconds(target);
     sendCommand('seekTo', [target, true]);
   };
 
-  const handleTogglePlayPause = () => {
-    if (isPlaying) {
+  const handleTogglePlayPause = useCallback(() => {
+    if (isPlayingRef.current) {
       sendCommand('pauseVideo');
+      isPlayingRef.current = false;
       setIsPlaying(false);
+      onPlaybackProgressRef.current?.(Math.floor(currentTimeRef.current), false);
     } else {
       sendCommand('playVideo');
+      isPlayingRef.current = true;
       setIsPlaying(true);
+      onPlaybackProgressRef.current?.(Math.floor(currentTimeRef.current), true);
     }
-  };
+  }, [sendCommand]);
+
+  useEffect(() => {
+    onRegisterMiniPlayToggle?.(isIframeMounted ? handleTogglePlayPause : null);
+    return () => onRegisterMiniPlayToggle?.(null);
+  }, [isIframeMounted, handleTogglePlayPause, onRegisterMiniPlayToggle]);
 
   const applyVolumeToPlayer = (level: number) => {
     if (level <= 0) {
@@ -411,37 +698,97 @@ export function WatchView({
     }
   };
 
+  const handleMinimize = () => {
+    const wholeSec = Math.floor(currentTimeRef.current);
+    if (wholeSec >= 5) {
+      onSaveResumePosition(video.id, wholeSec, true);
+    }
+    onMinimizeToAudioBar();
+  };
+
+  const handleUnload = () => {
+    const wholeSec = Math.floor(currentTimeRef.current);
+    if (wholeSec >= 5) {
+      onSaveResumePosition(video.id, wholeSec, true);
+    }
+    onUnloadPlayer();
+  };
+
+  const handleStartOver = () => {
+    setCurrentSeconds(0);
+    currentTimeRef.current = 0;
+    setSessionStartSeconds(0);
+    onStartOverFromZero(video.id);
+    onMountPlayer();
+  };
+
+  const handleToggleVpnEmbed = () => {
+    const next = !settings.useStandardEmbed;
+    const wholeSec = Math.floor(currentTimeRef.current);
+    if (isIframeMounted && wholeSec >= 5) {
+      onSaveResumePosition(video.id, wholeSec, true);
+      setSessionStartSeconds(wholeSec);
+    }
+    onUpdateSettings({useStandardEmbed: next});
+    onNotify(
+      next
+        ? 'Switched to youtube.com embed (VPN / signed-in session).'
+        : 'Switched back to guest no-cookie embed.'
+    );
+  };
+
+  const backgroundAllowed = !settings.autoUnloadOnHide;
+
+  const handleToggleBackgroundPlay = () => {
+    const nextAllowBackground = settings.autoUnloadOnHide;
+    const nextAutoUnload = !nextAllowBackground;
+    onUpdateSettings({
+      autoUnloadOnHide: nextAutoUnload,
+      dataSaverPreset:
+        settings.thumbnailMode === 'low' && settings.resultCap === 10 && nextAutoUnload,
+    });
+    onNotify(
+      nextAllowBackground
+        ? 'Background playback allowed — stays playing when minimized.'
+        : 'Background playback off — unloads player when minimized.'
+    );
+  };
+
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-sm font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Back</span>
-        </button>
+    <div className={isMinimized ? '' : 'space-y-6'}>
+      {!isMinimized && (
+        <div className="flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-sm font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Back</span>
+          </button>
 
-        <span className="font-mono text-xs tabular-nums text-[#a1a1aa]">
-          {isIframeMounted ? 'Player mounted · 1 iframe' : 'Facade active · 0 iframes'}
-        </span>
-      </div>
+          <span className="font-mono text-xs tabular-nums text-[#a1a1aa]">
+            {isIframeMounted ? 'Player mounted · 1 iframe' : 'Facade active · 0 iframes'}
+          </span>
+        </div>
+      )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-        <div className="space-y-4 lg:col-span-8">
+      <div className={isMinimized ? '' : 'grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start'}>
+        <div className={isMinimized ? '' : 'space-y-4 lg:col-span-8'}>
           <div
             className={
-              isIframeMounted && rotationMode !== 'none'
-                ? 'fixed inset-0 z-50 flex items-center justify-center overflow-hidden bg-[#000000]'
-                : 'relative aspect-video w-full overflow-hidden rounded-xl border border-[#27272a] bg-[#000000]'
+              isMinimized
+                ? 'pointer-events-none fixed left-0 top-0 h-px w-px overflow-hidden opacity-0'
+                : isIframeMounted && rotationMode !== 'none'
+                  ? 'fixed inset-0 z-50 flex items-center justify-center overflow-hidden bg-[#000000]'
+                  : 'relative aspect-video w-full overflow-hidden rounded-xl border border-[#27272a] bg-[#000000]'
             }
           >
             {isIframeMounted ? (
               <>
                 <div
                   className={
-                    audioOnly
+                    isMinimized || audioOnly
                       ? 'pointer-events-none absolute h-px w-px overflow-hidden opacity-0'
                       : rotationMode !== 'none' && isPortraitViewport
                         ? `shrink-0 ${
@@ -452,8 +799,9 @@ export function WatchView({
                 >
                   <iframe
                     ref={iframeRef}
-                    key={`${video.id}_${settings.preferredQuality}`}
+                    key={`${video.id}_${embedHost}`}
                     src={embedUrl}
+                    onLoad={sendListeningHandshake}
                     title={video.title}
                     className="h-full w-full border-0"
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
@@ -462,7 +810,7 @@ export function WatchView({
                   />
                 </div>
 
-                {audioOnly && (
+                {!isMinimized && audioOnly && (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#121215] px-6 text-center">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[#27272a] bg-[#18181b]">
                       <Headphones className="h-5 w-5 text-[#ef4444]" aria-hidden="true" />
@@ -519,7 +867,7 @@ export function WatchView({
                   </div>
                 )}
 
-                {!audioOnly && rotationMode !== 'none' && (
+                {!isMinimized && !audioOnly && rotationMode !== 'none' && (
                   <div className="fixed right-3 top-16 z-50 flex items-center gap-2 pt-safe">
                     <button
                       type="button"
@@ -543,212 +891,280 @@ export function WatchView({
                 )}
               </>
             ) : (
-              <button
-                type="button"
-                onClick={onMountPlayer}
-                className="group relative flex h-full w-full items-center justify-center overflow-hidden bg-[#121215] text-left focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#ef4444]"
-                aria-label={`Load and play ${video.title}`}
-              >
-                {posterUrl && !posterFailed && (
-                  <img
-                    src={posterUrl}
-                    alt={video.title}
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    onError={() => setPosterFailed(true)}
-                    className="h-full w-full object-cover opacity-75 transition-opacity group-hover:opacity-90"
+              !isMinimized && (
+                <button
+                  type="button"
+                  onClick={onMountPlayer}
+                  className="group relative flex h-full w-full items-center justify-center overflow-hidden bg-[#121215] text-left focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#ef4444]"
+                  aria-label={`Load and play ${video.title}`}
+                >
+                  {posterUrl && !posterFailed && (
+                    <img
+                      src={posterUrl}
+                      alt={video.title}
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      onError={() => setPosterFailed(true)}
+                      className="h-full w-full object-cover opacity-75 transition-opacity group-hover:opacity-90"
+                    />
+                  )}
+                  <div
+                    className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/20"
+                    aria-hidden="true"
                   />
-                )}
-                <div
-                  className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/20"
-                  aria-hidden="true"
-                />
-                <div className="relative z-10 flex flex-col items-center gap-3 px-4 text-center">
-                  <span className="flex h-16 w-16 items-center justify-center rounded-full bg-[#ef4444] text-[#fafafa] transition-transform group-hover:scale-105">
-                    <Play className="ml-0.5 h-7 w-7 fill-current" aria-hidden="true" />
-                  </span>
-                  <div className="space-y-0.5">
-                    <p className="text-sm font-semibold text-[#fafafa]">Tap to load player</p>
-                    <p className="text-xs text-[#d4d4d8]">
-                      Click-to-load keeps RAM near zero until playback starts
-                    </p>
+                  <div className="relative z-10 flex flex-col items-center gap-3 px-4 text-center">
+                    <span className="flex h-16 w-16 items-center justify-center rounded-full bg-[#ef4444] text-[#fafafa] transition-transform group-hover:scale-105">
+                      <Play className="ml-0.5 h-7 w-7 fill-current" aria-hidden="true" />
+                    </span>
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-semibold text-[#fafafa]">
+                        {resumeSec >= 10 ? `Resume from ${formatTime(resumeSec)}` : 'Tap to load player'}
+                      </p>
+                      <p className="text-xs text-[#d4d4d8]">
+                        Click-to-load keeps RAM near zero until playback starts
+                      </p>
+                    </div>
                   </div>
-                </div>
-              </button>
+                </button>
+              )
             )}
           </div>
 
-          <div className="space-y-2 border-b border-[#27272a] pb-4">
-            <h1 className="text-lg font-semibold leading-snug text-[#fafafa] sm:text-xl">
-              {video.title}
-            </h1>
-            <p className="text-xs text-[#a1a1aa]">
-              <span className="font-medium text-[#d4d4d8]">{video.channel}</span>
-              {video.duration && (
-                <>
-                  <span className="mx-1.5 text-[#52525b]" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums">{video.duration}</span>
-                </>
-              )}
-              {video.views && (
-                <>
-                  <span className="mx-1.5 text-[#52525b]" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="tabular-nums">{video.views}</span>
-                </>
-              )}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {isIframeMounted && (
+          {!isMinimized && !isIframeMounted && resumeSec >= 10 && (
+            <div>
               <button
                 type="button"
-                onClick={onUnloadPlayer}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#7f1d1d] bg-[#181012] px-3.5 text-xs font-semibold text-[#fecaca] transition-colors hover:bg-[#241416] whitespace-nowrap shrink-0"
+                onClick={handleStartOver}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#121215] px-3 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46]"
               >
-                <Power className="h-4 w-4" aria-hidden="true" />
-                <span>Unload Player</span>
+                <RotateCcw className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                <span>Start Over from 0:00</span>
               </button>
-            )}
+            </div>
+          )}
 
-            {isIframeMounted && (
-              <button
-                type="button"
-                onClick={handleToggleAudioOnly}
-                className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  audioOnly
-                    ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
-                    : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
-                }`}
-              >
-                <Headphones
-                  className={`h-4 w-4 ${audioOnly ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
-                  aria-hidden="true"
-                />
-                <span>{audioOnly ? 'Video Mode' : 'Audio Only'}</span>
-              </button>
-            )}
+          {!isMinimized && (
+            <>
+              <div className="space-y-2 border-b border-[#27272a] pb-4">
+                <h1 className="text-lg font-semibold leading-snug text-[#fafafa] sm:text-xl">
+                  {video.title}
+                </h1>
+                <p className="text-xs text-[#a1a1aa]">
+                  <span className="font-medium text-[#d4d4d8]">{video.channel}</span>
+                  {video.duration && (
+                    <>
+                      <span className="mx-1.5 text-[#52525b]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums">{video.duration}</span>
+                    </>
+                  )}
+                  {video.views && (
+                    <>
+                      <span className="mx-1.5 text-[#52525b]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="tabular-nums">{video.views}</span>
+                    </>
+                  )}
+                </p>
+              </div>
 
-            {isIframeMounted && !audioOnly && (
-              <button
-                type="button"
-                onClick={() => setRotationMode('landscape')}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-              >
-                <RotateCw className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-                <span>Rotate</span>
-              </button>
-            )}
+              <div className="flex flex-wrap items-center gap-2">
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={handleUnload}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#7f1d1d] bg-[#181012] px-3.5 text-xs font-semibold text-[#fecaca] transition-colors hover:bg-[#241416] whitespace-nowrap shrink-0"
+                  >
+                    <Power className="h-4 w-4" aria-hidden="true" />
+                    <span>Unload</span>
+                  </button>
+                )}
 
-            {isIframeMounted && (
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !loopEnabled;
-                  setLoopEnabled(next);
-                  onNotify(next ? 'Loop enabled — video will repeat.' : 'Loop turned off.');
-                }}
-                className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  loopEnabled
-                    ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
-                    : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
-                }`}
-              >
-                <Repeat
-                  className={`h-4 w-4 ${loopEnabled ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
-                  aria-hidden="true"
-                />
-                <span>{loopEnabled ? 'Loop: On' : 'Loop'}</span>
-              </button>
-            )}
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={handleMinimize}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                  >
+                    <Minimize2 className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                    <span>Audio Bar</span>
+                  </button>
+                )}
 
-            {isIframeMounted && (
-              <button
-                type="button"
-                onClick={() => setIsDimmed(true)}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-              >
-                <Moon className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-                <span>Dim Screen</span>
-              </button>
-            )}
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={handleToggleAudioOnly}
+                    className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      audioOnly
+                        ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                        : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                    }`}
+                  >
+                    <Headphones
+                      className={`h-4 w-4 ${audioOnly ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                      aria-hidden="true"
+                    />
+                    <span>{audioOnly ? 'Video Mode' : 'Audio Only'}</span>
+                  </button>
+                )}
 
-            <button
-              type="button"
-              onClick={() => onToggleSave(video)}
-              className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                isSaved
-                  ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
-                  : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
-              }`}
-            >
-              {isSaved ? (
-                <BookmarkCheck className="h-4 w-4 text-[#ef4444]" aria-hidden="true" />
-              ) : (
-                <Bookmark className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-              )}
-              <span>{isSaved ? 'Saved' : 'Save'}</span>
-            </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={backgroundAllowed}
+                  onClick={handleToggleBackgroundPlay}
+                  title="Keep playing when this window is minimized or you switch tabs"
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    backgroundAllowed
+                      ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  <PlayCircle
+                    className={`h-4 w-4 ${backgroundAllowed ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                    aria-hidden="true"
+                  />
+                  <span>{backgroundAllowed ? 'Background: On' : 'Background: Off'}</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => onToggleQueue(video)}
-              className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                isCurrentQueued
-                  ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
-                  : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
-              }`}
-            >
-              <ListPlus className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-              <span>{isCurrentQueued ? 'Queued' : 'Queue'}</span>
-            </button>
+                {isIframeMounted && !audioOnly && (
+                  <button
+                    type="button"
+                    onClick={() => setRotationMode('landscape')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                  >
+                    <RotateCw className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                    <span>Rotate</span>
+                  </button>
+                )}
 
-            <button
-              type="button"
-              onClick={() => setShowCollections((s) => !s)}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-            >
-              <FolderPlus className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-              <span>Folder</span>
-            </button>
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !loopEnabled;
+                      setLoopEnabled(next);
+                      onNotify(next ? 'Loop enabled — video will repeat.' : 'Loop turned off.');
+                    }}
+                    className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      loopEnabled
+                        ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                        : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                    }`}
+                  >
+                    <Repeat
+                      className={`h-4 w-4 ${loopEnabled ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                      aria-hidden="true"
+                    />
+                    <span>{loopEnabled ? 'Loop: On' : 'Loop'}</span>
+                  </button>
+                )}
 
-            <button
-              type="button"
-              onClick={handleCopyLink}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-            >
-              {copied ? (
-                <Check className="h-4 w-4 text-[#ef4444]" aria-hidden="true" />
-              ) : (
-                <Copy className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-              )}
-              <span>{copied ? 'Copied' : 'Copy Link'}</span>
-            </button>
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSleepModal(true)}
+                    className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      sleepLabel !== 'Off'
+                        ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                        : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                    }`}
+                  >
+                    <Clock
+                      className={`h-4 w-4 ${sleepLabel !== 'Off' ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                      aria-hidden="true"
+                    />
+                    <span>Sleep: {sleepLabel}</span>
+                  </button>
+                )}
 
-            <a
-              href={`https://www.youtube.com/watch?v=${video.id}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
-            >
-              <ExternalLink className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
-              <span>YouTube</span>
-            </a>
-          </div>
+                {isIframeMounted && (
+                  <button
+                    type="button"
+                    onClick={() => setIsDimmed(true)}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                  >
+                    <Moon className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                    <span>Dim Screen</span>
+                  </button>
+                )}
+
+                {queue.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onPlayNextInQueue}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#ef4444] px-3.5 text-xs font-semibold text-[#fafafa] transition-colors hover:bg-[#dc2626] whitespace-nowrap shrink-0"
+                  >
+                    <SkipForward className="h-4 w-4" aria-hidden="true" />
+                    <span>{isIframeMounted ? 'Next' : `Next in Queue (${queue.length})`}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onToggleSave(video)}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    isSaved
+                      ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  {isSaved ? (
+                    <BookmarkCheck className="h-4 w-4 text-[#ef4444]" aria-hidden="true" />
+                  ) : (
+                    <Bookmark className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                  )}
+                  <span>{isSaved ? 'Saved' : 'Save'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleQueue(video)}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    isCurrentQueued
+                      ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  <ListPlus className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                  <span>{isCurrentQueued ? 'Queued' : 'Queue'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCollections((s) => !s)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                >
+                  <FolderPlus className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                  <span>Playlist</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#27272a] bg-[#121215] px-3.5 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap shrink-0"
+                >
+                  {copied ? (
+                    <Check className="h-4 w-4 text-[#ef4444]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-4 w-4 text-[#a1a1aa]" aria-hidden="true" />
+                  )}
+                  <span>{copied ? 'Copied' : 'Copy Link'}</span>
+                </button>
+              </div>
 
           {showCollections && (
             <div className="rounded-xl border border-[#27272a] bg-[#121215] p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-[#fafafa]">Add to local collection</p>
+                <p className="text-xs font-semibold text-[#fafafa]">Add to playlist</p>
                 <button
                   type="button"
                   onClick={() => setShowCollections(false)}
                   className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded text-[#a1a1aa] hover:text-[#fafafa]"
-                  aria-label="Close folders panel"
+                  aria-label="Close playlists panel"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -783,7 +1199,7 @@ export function WatchView({
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleCreateFolder()}
-                  placeholder="New folder name (e.g. Study)"
+                  placeholder="New playlist name (e.g. Study)"
                   className="min-h-[40px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-xs text-[#fafafa] placeholder:text-[#71717a] focus:border-[#ef4444] focus:outline-none"
                 />
                 <button
@@ -800,23 +1216,42 @@ export function WatchView({
 
           <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#121215] p-3">
             <div className="space-y-2">
-              <p className="text-xs font-semibold text-[#fafafa]">Video Resolution</p>
-              <div className="grid grid-cols-5 gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] p-1">
-                {QUALITY_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handleSelectQuality(opt.id)}
-                    className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                      settings.preferredQuality === opt.id
-                        ? 'bg-[#27272a] text-[#fafafa]'
-                        : 'text-[#a1a1aa] hover:text-[#fafafa]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#fafafa]">Video Resolution</p>
+                {isIframeMounted && actualQuality && (
+                  <span className="font-mono text-xs tabular-nums text-[#a1a1aa]">
+                    Active: {QUALITY_LABELS[actualQuality] ?? actualQuality}
+                  </span>
+                )}
               </div>
+              <div className="grid grid-cols-5 gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] p-1">
+                {QUALITY_OPTIONS.map((opt) => {
+                  const isUnavailable =
+                    isIframeMounted &&
+                    opt.id !== 'auto' &&
+                    availableQualities.length > 0 &&
+                    !availableQualities.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSelectQuality(opt.id)}
+                      className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                        settings.preferredQuality === opt.id
+                          ? 'bg-[#27272a] text-[#fafafa]'
+                          : isUnavailable
+                            ? 'text-[#52525b] hover:text-[#a1a1aa]'
+                            : 'text-[#a1a1aa] hover:text-[#fafafa]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {qualityMismatchNote && (
+                <p className="text-[11px] leading-relaxed text-[#a1a1aa]">{qualityMismatchNote}</p>
+              )}
             </div>
 
             <div className="space-y-2 border-t border-[#27272a] pt-3">
@@ -862,68 +1297,105 @@ export function WatchView({
             </div>
           </div>
 
-          <p className="text-xs leading-relaxed text-[#71717a]">
-            Tip: Resolution supports <span className="text-[#a1a1aa]">Auto, 1080p, 720p, 480p, and 240p</span>{' '}
-            (you can also switch inside the player gear icon).
-            {settings.autoUnloadOnHide && ' Auto-unload frees the iframe when you leave this tab or lock your phone.'}{' '}
-            On a VPN and seeing a bot check?{' '}
-            <a
-              href="https://accounts.google.com/ServiceLogin?service=youtube"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#a1a1aa] underline underline-offset-2 hover:text-[#fafafa]"
-            >
-              Sign in on YouTube
-            </a>{' '}
-            and enable Standard YouTube Embed in Efficiency.
-          </p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleVpnEmbed}
+                  className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    settings.useStandardEmbed
+                      ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  <Shield
+                    className={`h-3.5 w-3.5 ${settings.useStandardEmbed ? 'text-[#ef4444]' : 'text-[#a1a1aa]'}`}
+                    aria-hidden="true"
+                  />
+                  <span>{settings.useStandardEmbed ? 'VPN: On' : 'VPN: Off'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenSignInModal}
+                  className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                    settings.youtubeSignedIn
+                      ? 'border-[#ef4444]/60 bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#121215] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  <LogIn className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                  <span>{settings.youtubeSignedIn ? 'Signed In' : 'Sign In'}</span>
+                </button>
+
+                <a
+                  href={`https://www.youtube.com/watch?v=${video.id}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-[#27272a] bg-[#121215] px-3 text-xs font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-[#a1a1aa]" aria-hidden="true" />
+                  <span>YouTube</span>
+                </a>
+              </div>
+
+              <p className="text-xs leading-relaxed text-[#71717a]">
+                Tip: Resolution supports <span className="text-[#a1a1aa]">Auto, 1080p, 720p, 480p, and 240p</span>{' '}
+                (you can also switch inside the player gear icon). Turn on{' '}
+                <span className="text-[#a1a1aa]">Background: On</span> to keep playing when you minimize the browser window or switch tabs on PC, or tap{' '}
+                <span className="text-[#a1a1aa]">Audio Bar</span> to keep listening while browsing inside TubeLite.
+                {settings.autoUnloadOnHide && ' Auto-unload currently frees the iframe when minimized.'}
+              </p>
+            </>
+          )}
         </div>
 
-        <aside className="rounded-xl border border-[#27272a] bg-[#121215] p-4 lg:col-span-4">
-          <div className="flex items-center justify-between gap-2 border-b border-[#27272a] pb-3">
-            <h2 className="text-sm font-semibold text-[#fafafa]">
-              Queue
-              <span className="ml-2 font-mono text-xs font-normal tabular-nums text-[#a1a1aa]">
-                {queue.length}
-              </span>
-            </h2>
-            {queue.length > 0 && (
-              <button
-                type="button"
-                onClick={onClearQueue}
-                className="inline-flex min-h-[32px] items-center gap-1 px-2 text-xs text-[#a1a1aa] hover:text-[#ef4444] whitespace-nowrap shrink-0"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Clear</span>
-              </button>
-            )}
-          </div>
-
-          {queue.length === 0 ? (
-            <p className="py-8 text-center text-xs leading-relaxed text-[#71717a]">
-              Queue is empty. Tap the queue button on any video to line up your next watch.
-            </p>
-          ) : (
-            <div className="mt-1 divide-y divide-[#27272a]">
-              {queue.map((item) => (
-                <VideoCard
-                  key={item.id}
-                  video={item}
-                  thumbnailMode={settings.thumbnailMode}
-                  isSaved={savedIds.has(item.id)}
-                  isQueued={true}
-                  compact
-                  onPlay={onPlayVideo}
-                  onToggleSave={onToggleSave}
-                  onToggleQueue={onToggleQueue}
-                />
-              ))}
+        {!isMinimized && (
+          <aside className="rounded-xl border border-[#27272a] bg-[#121215] p-4 lg:col-span-4">
+            <div className="flex items-center justify-between gap-2 border-b border-[#27272a] pb-3">
+              <h2 className="text-sm font-semibold text-[#fafafa]">
+                Queue
+                <span className="ml-2 font-mono text-xs font-normal tabular-nums text-[#a1a1aa]">
+                  {queue.length}
+                </span>
+              </h2>
+              {queue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearQueue}
+                  className="inline-flex min-h-[32px] items-center gap-1 px-2 text-xs text-[#a1a1aa] hover:text-[#ef4444] whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Clear</span>
+                </button>
+              )}
             </div>
-          )}
-        </aside>
+
+            {queue.length === 0 ? (
+              <p className="py-8 text-center text-xs leading-relaxed text-[#71717a]">
+                Queue is empty. Tap the queue button on any video to line up your next watch.
+              </p>
+            ) : (
+              <div className="mt-1 divide-y divide-[#27272a]">
+                {queue.map((item) => (
+                  <VideoCard
+                    key={item.id}
+                    video={item}
+                    thumbnailMode={settings.thumbnailMode}
+                    isSaved={savedIds.has(item.id)}
+                    isQueued={true}
+                    compact
+                    onPlay={onPlayVideo}
+                    onToggleSave={onToggleSave}
+                    onToggleQueue={onToggleQueue}
+                  />
+                ))}
+              </div>
+            )}
+          </aside>
+        )}
       </div>
 
-      {isDimmed && (
+      {!isMinimized && isDimmed && (
         <button
           type="button"
           onClick={() => setIsDimmed(false)}
@@ -935,6 +1407,65 @@ export function WatchView({
             On LCD phones like Poco M2 Pro, also lower system brightness for maximum battery saving.
           </p>
         </button>
+      )}
+
+      {!isMinimized && showSleepModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sleep-timer-title"
+          onClick={() => setShowSleepModal(false)}
+        >
+          <div
+            className="w-full max-w-xs space-y-3 rounded-2xl border border-[#27272a] bg-[#121215] p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 id="sleep-timer-title" className="text-sm font-semibold text-[#fafafa]">
+                Sleep Timer
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowSleepModal(false)}
+                className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-[#a1a1aa] hover:text-[#fafafa]"
+                aria-label="Close sleep timer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                {label: 'Off', action: () => onSetSleepMinutes(null), active: sleepLabel === 'Off'},
+                {label: '15 min', action: () => onSetSleepMinutes(15), active: false},
+                {label: '30 min', action: () => onSetSleepMinutes(30), active: false},
+                {label: '45 min', action: () => onSetSleepMinutes(45), active: false},
+                {label: '60 min', action: () => onSetSleepMinutes(60), active: false},
+                {
+                  label: 'End of video',
+                  action: () => onSetSleepEndOfVideo(),
+                  active: sleepEndOfVideo,
+                },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => {
+                    opt.action();
+                    setShowSleepModal(false);
+                  }}
+                  className={`min-h-[40px] rounded-lg border px-3 text-xs font-semibold transition-colors ${
+                    opt.active
+                      ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#fafafa]'
+                      : 'border-[#27272a] bg-[#09090b] text-[#fafafa] hover:border-[#3f3f46]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

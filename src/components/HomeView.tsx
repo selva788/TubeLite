@@ -1,7 +1,7 @@
-import {ArrowRight, ClipboardPaste, Link2, RotateCcw, Search, X} from 'lucide-react';
+import {ArrowRight, ClipboardPaste, Link2, ListVideo, RotateCcw, Search, X} from 'lucide-react';
 import {useEffect, useRef, useState, type FormEvent} from 'react';
 import type {EfficiencySettings, VideoItem} from '../types';
-import {parseYouTubeVideoId} from '../utils/youtube';
+import {parseYouTubePlaylistId, parseYouTubeVideoId} from '../utils/youtube';
 import {VideoCard} from './VideoCard';
 
 interface HomeViewProps {
@@ -16,7 +16,7 @@ interface HomeViewProps {
   error: string | null;
   focusInputSignal: number;
   onSearch: (query: string) => void;
-  onOpenUrl: (videoId: string) => void;
+  onOpenLink: (videoId: string | null, playlistId: string | null) => void;
   onPlay: (video: VideoItem) => void;
   onToggleSave: (video: VideoItem) => void;
   onToggleQueue: (video: VideoItem) => void;
@@ -35,7 +35,7 @@ export function HomeView({
   error,
   focusInputSignal,
   onSearch,
-  onOpenUrl,
+  onOpenLink,
   onPlay,
   onToggleSave,
   onToggleQueue,
@@ -57,13 +57,14 @@ export function HomeView({
   }, [lastQuery]);
 
   const detectedId = parseYouTubeVideoId(inputValue);
+  const detectedPlaylistId = parseYouTubePlaylistId(inputValue);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = inputValue.trim();
     if (!trimmed) return;
-    if (detectedId) {
-      onOpenUrl(detectedId);
+    if (detectedId || detectedPlaylistId) {
+      onOpenLink(detectedId, detectedPlaylistId);
       return;
     }
     onSearch(trimmed);
@@ -73,10 +74,12 @@ export function HomeView({
     try {
       const text = await navigator.clipboard.readText();
       if (!text.trim()) return;
-      setInputValue(text.trim());
-      const id = parseYouTubeVideoId(text.trim());
-      if (id) {
-        onOpenUrl(id);
+      const clean = text.trim();
+      setInputValue(clean);
+      const id = parseYouTubeVideoId(clean);
+      const playlistId = parseYouTubePlaylistId(clean);
+      if (id || playlistId) {
+        onOpenLink(id, playlistId);
       } else {
         inputRef.current?.focus();
       }
@@ -102,14 +105,20 @@ export function HomeView({
         <form onSubmit={handleSubmit} className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
           <div className="relative flex-1">
             <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#a1a1aa]">
-              {detectedId ? <Link2 className="h-4 w-4 text-[#ef4444]" /> : <Search className="h-4 w-4" />}
+              {detectedPlaylistId && !detectedId ? (
+                <ListVideo className="h-4 w-4 text-[#ef4444]" />
+              ) : detectedId ? (
+                <Link2 className="h-4 w-4 text-[#ef4444]" />
+              ) : (
+                <Search className="h-4 w-4" />
+              )}
             </span>
             <input
               ref={inputRef}
               type="text"
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
-              placeholder="Search videos or paste YouTube URL / ID..."
+              placeholder="Search videos or paste YouTube video / playlist URL..."
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
@@ -136,7 +145,15 @@ export function HomeView({
               disabled={!inputValue.trim() || isLoading}
               className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#ef4444] px-5 text-sm font-semibold text-[#fafafa] transition-colors hover:bg-[#dc2626] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none whitespace-nowrap shrink-0"
             >
-              <span>{detectedId ? 'Open Video' : 'Search'}</span>
+              <span>
+                {detectedId && detectedPlaylistId
+                  ? 'Open Link'
+                  : detectedPlaylistId
+                    ? 'Import Playlist'
+                    : detectedId
+                      ? 'Open Video'
+                      : 'Search'}
+              </span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
 
@@ -326,9 +343,9 @@ export function HomeView({
               </p>
             </div>
             <div className="space-y-1.5">
-              <h2 className="text-sm font-semibold text-[#fafafa]">Paste any YouTube link</h2>
+              <h2 className="text-sm font-semibold text-[#fafafa]">Paste any video or playlist</h2>
               <p className="text-xs leading-relaxed text-[#a1a1aa]">
-                Works with youtube.com, youtu.be, Shorts URLs (opened in the normal player), or 11-character video IDs.
+                Works with youtube.com, youtu.be, Shorts URLs, public playlists, or 11-character video IDs.
               </p>
             </div>
           </div>

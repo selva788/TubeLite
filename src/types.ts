@@ -6,6 +6,7 @@ export interface VideoItem {
   views: string;
   thumbnailUrl: string;
   addedAt?: number;
+  resumeSeconds?: number;
 }
 
 export interface Collection {
@@ -26,6 +27,7 @@ export interface EfficiencySettings {
   autoUnloadOnHide: boolean;
   dataSaverPreset: boolean;
   useStandardEmbed: boolean;
+  youtubeSignedIn: boolean;
   preferredQuality: VideoQuality;
   volume: number;
 }
@@ -44,6 +46,7 @@ export const DEFAULT_SETTINGS: EfficiencySettings = {
   autoUnloadOnHide: true,
   dataSaverPreset: true,
   useStandardEmbed: false,
+  youtubeSignedIn: false,
   preferredQuality: 'auto',
   volume: 100,
 };
